@@ -31,12 +31,13 @@ Whether you are buying a second-hand MacBook Air, reselling a refurbished MacBoo
 ## Quick start
 
 ```zsh
-chmod +x macwild.zsh
-./macwild.zsh                                # full audit
-./macwild.zsh --deep --redact                # deeper check, identifiers masked
-./macwild.zsh --output ~/Desktop/mac-report  # writes .log/.json/.html/.csv
+./install.sh               # one-time: adds the short `mw` command to your PATH
+mw                         # full audit
+mw --deep --redact         # deeper check, identifiers masked
+mw --output ~/Desktop/mac-report   # writes .log/.json/.html/.csv
 ```
 
+Or run directly without installing: `./macwild.zsh` (same options).
 See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional `sudo` extras.
 
 ## Options

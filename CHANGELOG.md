@@ -2,6 +2,14 @@
 
 All notable changes to macwild are documented here.
 
+## [Unreleased]
+
+### Added
+- `install.sh`: installs a short `mw` command (symlink to `macwild.zsh`) into a writable directory on `PATH` so the audit can be started with just `mw` from any terminal.
+
+### Changed
+- README quick start condensed to the short `mw` workflow.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added
