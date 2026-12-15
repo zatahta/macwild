@@ -1,0 +1,13 @@
+# Reports produced by macwild
+out/
+reports/
+*.log
+macwild_*.json
+macwild_*.html
+macwild_*.csv
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/
+*.swp

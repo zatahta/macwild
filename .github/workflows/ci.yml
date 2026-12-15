@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Syntax + ASCII check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
+
+      - name: Parse check
+        run: zsh -n macwild.zsh
+
+      - name: Enforce ASCII-only script
+        run: |
+          if LC_ALL=C grep -nP '[^\x00-\x7F]' macwild.zsh; then
+            echo "Non-ASCII bytes found in macwild.zsh"
+            exit 1
+          fi
+          echo "ASCII OK"
+
+      - name: Check no network tools used
+        run: |
+          if grep -nE '\b(curl|wget|nc|ncat|ssh)\b[[:space:]]' macwild.zsh | grep -v '^.*#'; then
+            echo "Network command references found; macwild must remain offline"
+            exit 1
+          fi
+          echo "No network commands referenced"
+
+  smoke-macos:
+    name: Smoke audit (Apple Silicon macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect architecture
+        id: arch
+        run: |
+          echo "arm64=$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" >> "$GITHUB_OUTPUT"
+
+      - name: Run redacted deep audit in CI (Apple Silicon)
+        if: steps.arch.outputs.arm64 == '1'
+        run: |
+          chmod +x macwild.zsh
+          ./macwild.zsh --deep --redact --no-benchmark --no-color --output out || [ $? -eq 3 ]
+          python3 - <<'PY'
+          import glob, json, sys
+          files = glob.glob("out/*.json")
+          assert files, "no JSON report produced"
+          data = json.load(open(files[0]))
+          assert data["tool"] == "macwild"
+          assert data["redacted"] is True
+          assert len(data["sections"]) >= 9
+          for name in ("log", "csv", "html"):
+              assert glob.glob(f"out/*.{name}"), f"missing .{name} report"
+          print("smoke report OK:", data["verdict"], len(data["sections"]), "sections")
+          PY
+
+      - name: Upload reports
+        if: steps.arch.outputs.arm64 == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macwild-smoke-reports
+          path: out/

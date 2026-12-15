@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to macwild are documented here.
+
+## [1.0.0] - 2026-12-15
+
+### Added
+- Initial release: single-file zsh audit for Apple Silicon MacBooks, read-only by design.
+- Sections: Identity, Battery, Storage (+ optional smartctl NVMe SMART), Drive Benchmark, Ownership & Locks, Security, Stability & Logs, Display & Hardware, Deep Check (`--deep`) and Summary scorecard.
+- `--redact` identifier masking applied retroactively to terminal and all exported outputs (serials, UUID/UDID, hostname/user/home path, battery/SSD serials, Wi-Fi/Bluetooth MACs, IPv4, UUIDs, share paths, personal camera/audio names).
+- `--output DIR` writes `.log`, `.json`, `.html` and `.csv` reports.
+- `--no-benchmark` and `--bench-size MB` for the direct-I/O temporary-file drive benchmark with cleanup trap.
+- Optional root extras: `bputil` Secure Boot details and `powermetrics` die temperatures/fan via `sudo`.
+- Exit codes: `0` clean/warnings, `3` issues found, `1` setup/argument errors.
+- Rejects unsupported platforms (non-macOS or Intel) with a clear message.
+- README, MIT license, .gitignore and CI workflow.
