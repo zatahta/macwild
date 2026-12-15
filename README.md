@@ -48,7 +48,7 @@ See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional 
 |---|---|
 | `--deep` | Adds installed apps, launch agents/daemons, system extensions, third-party kexts, listening ports, network route/DNS, shares, printers, VPNs and top processes. |
 | `--redact` | Masks serial numbers, hardware UUID/UDID, battery/SSD/Bluetooth/Wi-Fi MAC, computer/host names, user names and home paths, UUIDs, IPv4 addresses, camera/audio device personal names, and more in terminal and all file outputs. |
-| `-o DIR`, `--output DIR` | Writes `macwild-YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR`. |
+| `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-MacBook-Air_20261215-193455.log`; uses `REDACTED` when `--redact` is set). |
 | `--no-benchmark` | Skips the temporary-file drive speed test. |
 | `--bench-size MB` | Benchmark file size in MiB, 16-2048 (default 256). |
 | `--no-color` / `--color` | Disable or force ANSI colors (also honors `NO_COLOR`). |

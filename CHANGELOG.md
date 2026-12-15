@@ -9,6 +9,7 @@ All notable changes to macwild are documented here.
 
 ### Changed
 - README quick start condensed to the short `mw` workflow.
+- Report files from `--output DIR` are now named `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` (the Mac's hostname, sanitized for filenames) instead of `macwild-YYYYMMDD-HHMMSS.*`. Under `--redact` the device tag is `REDACTED`.
 
 ## [1.0.0] - 2026-12-15
 
