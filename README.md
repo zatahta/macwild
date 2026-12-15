@@ -33,8 +33,10 @@ Whether you are buying a second-hand MacBook Air, reselling a refurbished MacBoo
 ```zsh
 ./install.sh               # one-time: adds the short `mw` command to your PATH
 mw                         # full audit
+mw --deep                  # deeper check (non-redacted, real identifiers)
 mw --deep --redact         # deeper check, identifiers masked
-mw --output ~/Desktop/mac-report   # writes .log/.json/.html/.csv
+mw --output ~/Desktop/mac-report           # non-redacted reports (.log/.json/.html/.csv)
+mw --redact --output ~/Desktop/mac-report  # redacted reports (identifiers masked)
 ```
 
 Or run directly without installing: `./macwild.zsh` (same options).
