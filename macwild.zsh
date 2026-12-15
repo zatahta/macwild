@@ -892,7 +892,7 @@ collect_stability() {
     [[ -n "$gpu_t" ]] && row "GPU Die Temperature" "$gpu_t"
     [[ -n "$fan" ]] && row "Fan Speed" "$fan"
   else
-    note "For live SoC die temperatures and fan speed, run: sudo ./macwild.zsh --no-benchmark"
+    note "For live SoC die temperatures and fan speed, run: sudo mw --no-benchmark"
   fi
 
   PANIC_COUNT_30D="$panic_count"
