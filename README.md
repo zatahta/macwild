@@ -32,16 +32,12 @@ Whether you are buying a second-hand MacBook Air, reselling a refurbished MacBoo
 
 ```zsh
 chmod +x macwild.zsh
-
-./macwild.zsh                          # full audit, interactive terminal report
-./macwild.zsh --deep --redact          # plus apps/services/drivers/ports, identifiers masked
-./macwild.zsh --output ~/Desktop/mac-report   # writes .log + .json + .html + .csv
-./macwild.zsh --no-benchmark           # skip the temporary-file speed test
-./macwild.zsh --deep --bench-size 512  # larger benchmark file (16-2048 MiB)
-sudo ./macwild.zsh --deep --no-benchmark      # optional root extras (bputil, powermetrics)
+./macwild.zsh                                # full audit
+./macwild.zsh --deep --redact                # deeper check, identifiers masked
+./macwild.zsh --output ~/Desktop/mac-report  # writes .log/.json/.html/.csv
 ```
 
-> When running under `sudo`, macwild still reads the invoking user's profiles, audio and diagnostic data where possible, and `--redact` masks the invoking user's identifiers too.
+See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional `sudo` extras.
 
 ## Options
 
