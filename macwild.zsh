@@ -23,7 +23,7 @@ BENCH_MODE=0
 DO_STORAGE_TEST=0
 DO_RAM_TEST=0
 DO_CPU_TEST=0
-STORAGE_TEST_MB=2048
+STORAGE_TEST_MB="auto"
 STRESS_SECONDS=30
 OUTDIR=""
 COLOR_MODE="auto"
@@ -51,6 +51,16 @@ RAM_SCORE_FLOOR=500
 RAM_SCORE_CAP=200000
 CPU_SCORE_FLOOR=50000000
 CPU_SCORE_CAP=75000000000
+STORAGE_TYPE=""
+STORAGE_MODEL=""
+STORAGE_SERIAL=""
+STORAGE_NAND=""
+STORAGE_CONTROLLER=""
+STORAGE_VENDOR=""
+STORAGE_FIRMWARE=""
+STORAGE_SIZE_RULE=""
+STORAGE_SIZE_PROBE=""
+RESOLVED_SIZE_MB=""
 
 STAMP="$(date '+%Y%m%d-%H%M%S')"
 GEN_HUMAN="$(date '+%Y-%m-%d %H:%M:%S %Z')"
@@ -235,8 +245,10 @@ Options:
   -o, --output DIR    Write reports to DIR: .log, .json, .html and .csv.
   --no-benchmark      Skip the temporary-file drive speed test.
   --bench-size MB     Benchmark file size in MiB (16-2048, default 256).
-  --storage-test      Run ONLY a 2 GiB temp-file storage speed test (default size).
-  --storage-size SIZE Storage test size: e.g. 2G (default), 2048M or 2048.
+  --storage-test      Run ONLY an auto-sized temp-file storage speed test.
+  --storage-size SIZE Storage test size override (e.g. 2G, 2048M or 2048).
+                      Default: auto by storage type (HDD 256M, eMMC 1G,
+                      UFS 3G, NVMe 5G; other types probe speed and scale).
   --ram-test          Run ONLY the RAM check (bandwidth, patterns, pressure).
   --stress-test       Run ONLY the CPU stress test (all cores) with a score.
   --stress-seconds N  Stress-test duration in seconds (5-600, default 30).
@@ -356,12 +368,16 @@ parse_args() {
   [[ "$BENCH_SIZE_MB" == <-> ]] || die "--bench-size must be an integer between 16 and 2048"
   (( BENCH_SIZE_MB >= 16 && BENCH_SIZE_MB <= 2048 )) || die "--bench-size must be between 16 and 2048"
 
-  case "$STORAGE_TEST_MB" in
-    *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
-    *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
-  esac
-  [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must look like 2G, 2048M or 2048 (MiB)"
-  (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+  if [[ "$STORAGE_TEST_MB" == [Aa][Uu][Tt][Oo] ]]; then
+    STORAGE_TEST_MB="auto"
+  else
+    case "$STORAGE_TEST_MB" in
+      *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
+      *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
+    esac
+    [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must be auto or look like 2G, 2048M or 2048 (MiB)"
+    (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+  fi
 
   [[ "$STRESS_SECONDS" == <-> ]] || die "--stress-seconds must be an integer between 5 and 600"
   (( STRESS_SECONDS >= 5 && STRESS_SECONDS <= 600 )) || die "--stress-seconds must be between 5 and 600"
@@ -633,6 +649,17 @@ collect_storage() {
   row "TRIM Support" "$trim"
   row "NVMe SMART (profiler)" "$(kv_get "$SP_NVME" "S.M.A.R.T. status")"
 
+  detect_storage_details "$protocol"
+  row "Drive Type" "$(storage_type_label "$STORAGE_TYPE")"
+  row "Drive Model" "${STORAGE_MODEL:-N/A}"
+  row "Drive Serial" "${STORAGE_SERIAL:-N/A}"
+  row "NAND Maker" "${STORAGE_NAND:-N/A (not exposed by macOS)}"
+  row "Drive Controller" "${STORAGE_CONTROLLER:-N/A}"
+  if [[ -n "$STORAGE_VENDOR" ]]; then
+    row "Drive Vendor" "$STORAGE_VENDOR"
+  fi
+  row "Drive Firmware" "${STORAGE_FIRMWARE:-N/A}"
+
   SMART_OK=0
   SMART_USED=""
   SMART_USED_NUM=""
@@ -694,6 +721,88 @@ _dd_mbs() {
 _dd_secs() {
   local line="$1"
   printf '%s\n' "$line" | sed -nE 's/.*bytes transferred in ([0-9.]+) secs.*/\1/p' | head -1
+}
+
+storage_type_label() {
+  case "$1" in
+    hdd) print -r -- "HDD (hard disk drive)" ;;
+    emmc) print -r -- "eMMC (embedded flash)" ;;
+    ufs) print -r -- "UFS (Universal Flash Storage)" ;;
+    nvme) print -r -- "NVMe SSD" ;;
+    *) print -r -- "Other/unknown (${1:-unknown})" ;;
+  esac
+}
+
+storage_type_default_mb() {
+  case "$1" in
+    hdd) print -r -- 256 ;;
+    emmc) print -r -- 1024 ;;
+    ufs) print -r -- 3072 ;;
+    nvme) print -r -- 5120 ;;
+    *) print -r -- "" ;;
+  esac
+}
+
+detect_storage_details() {
+  local protocol="${1:-}"
+  if [[ -z "${SP_NVME:-}" ]]; then
+    SP_NVME="$(system_profiler SPNVMeDataType 2>/dev/null)"
+  fi
+  if [[ -z "$protocol" ]]; then
+    protocol="$(diskutil info / 2>/dev/null | awk -F: '/^[ ]*Protocol:/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }')"
+  fi
+  local nvme_model nvme_serial nvme_cap nvme_fw nvme_controller
+  nvme_model="$(kv_get "$SP_NVME" "Model")"
+  nvme_serial="$(kv_get "$SP_NVME" "Serial Number")"
+  nvme_cap="$(kv_get "$SP_NVME" "Capacity")"
+  nvme_fw="$(kv_get "$SP_NVME" "Revision")"
+  nvme_controller="$(printf '%s\n' "$SP_NVME" | awk '
+    { line=$0; gsub(/^[ \t]+|[ \t]+$/, "", line) }
+    line ~ /Controller:$/ { sub(/:$/, "", line); print line; exit }
+  ')"
+
+  STORAGE_TYPE="other"
+  if [[ -n "$nvme_model" || -n "$(kv_get "$SP_NVME" "BSD Name")" || "${protocol:l}" == *nvme* || "${protocol:l}" == *"apple fabric"* ]]; then
+    STORAGE_TYPE="nvme"
+  else
+    local dinfo solid rotational
+    dinfo="$(diskutil info / 2>/dev/null)"
+    solid="$(kv_get "$dinfo" "Solid State")"
+    rotational="$(kv_get "$dinfo" "Rotational")"
+    if [[ "${solid:l}" == "no" || "${rotational:l}" == "yes" ]]; then
+      STORAGE_TYPE="hdd"
+    else
+      STORAGE_TYPE="other"
+    fi
+  fi
+
+  STORAGE_MODEL="$nvme_model"
+  if [[ -z "$STORAGE_MODEL" ]]; then
+    STORAGE_MODEL="$(kv_get "$SP_STORAGE" "Device Name")"
+  fi
+  STORAGE_SERIAL="$nvme_serial"
+  STORAGE_FIRMWARE="$nvme_fw"
+  STORAGE_VENDOR=""
+  if [[ "$STORAGE_MODEL" == *Apple* ]]; then
+    STORAGE_VENDOR="Apple"
+  fi
+  STORAGE_NAND=""
+  if [[ -n "$STORAGE_MODEL" ]]; then
+    if [[ "$STORAGE_TYPE" == "nvme" ]]; then
+      STORAGE_NAND="N/A (not exposed by macOS for Apple SSDs)"
+    else
+      STORAGE_NAND="N/A (not exposed by macOS)"
+    fi
+  fi
+  STORAGE_CONTROLLER="$nvme_controller"
+  if [[ -z "$STORAGE_CONTROLLER" ]]; then
+    if [[ "$STORAGE_TYPE" == "nvme" ]]; then
+      STORAGE_CONTROLLER="Apple Fabric / NVMe controller"
+    else
+      STORAGE_CONTROLLER="N/A"
+    fi
+  fi
+  [[ -n "$STORAGE_SERIAL" ]] && add_term "$STORAGE_SERIAL"
 }
 
 collect_benchmark() {
@@ -1454,18 +1563,96 @@ CEOF
   return 0
 }
 
+probe_other_storage_macos() {
+  local dir="$1" probe="${1%/}/.macwild-size-probe-$$.bin"
+  BENCH_STORAGE_FILE="$probe"
+  local t0 t1 out secs mbs fallback=0
+  t0="$(bench_time_sec)"
+  out="$(LC_ALL=C dd if=/dev/zero of="$probe" bs=1m count=64 oflag=direct conv=fsync 2>&1)"
+  t1="$(bench_time_sec)"
+  if [[ -z "$(_dd_line "$out")" ]]; then
+    fallback=1
+    t0="$(bench_time_sec)"
+    out="$(LC_ALL=C dd if=/dev/zero of="$probe" bs=1m count=64 conv=fsync 2>&1)"
+    t1="$(bench_time_sec)"
+  fi
+  rm -f -- "$probe" 2>/dev/null
+  BENCH_STORAGE_FILE=""
+  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0.001) d=0.001; printf "%.3f", d }')"
+  if [[ -n "$(_dd_line "$out")" ]]; then
+    mbs="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (64.0 * 1048576.0 / 1000000.0) / s }')"
+  else
+    mbs=0
+  fi
+  print -r -- "${mbs}|${secs}|${fallback}"
+}
+
+resolve_storage_test_size() {
+  local dir="$1" type="$STORAGE_TYPE"
+  [[ -n "$type" ]] || type="other"
+  if [[ "$STORAGE_TEST_MB" != "auto" ]]; then
+    RESOLVED_SIZE_MB="$STORAGE_TEST_MB"
+    STORAGE_SIZE_RULE="manual override (--storage-size ${STORAGE_TEST_MB} MiB)"
+    STORAGE_SIZE_PROBE=""
+    return
+  fi
+  local default_mb
+  default_mb="$(storage_type_default_mb "$type")"
+  if [[ -n "$default_mb" ]]; then
+    RESOLVED_SIZE_MB="$default_mb"
+    STORAGE_SIZE_RULE="auto by storage type: $(storage_type_label "$type") -> ${default_mb} MiB"
+    STORAGE_SIZE_PROBE=""
+    return
+  fi
+  local probe_out probe_mbs probe_secs probe_fb chosen
+  probe_out="$(probe_other_storage_macos "$dir")"
+  probe_mbs="${probe_out%%|*}"
+  probe_secs="$(printf '%s' "$probe_out" | cut -d'|' -f2)"
+  probe_fb="$(printf '%s' "$probe_out" | cut -d'|' -f3)"
+  chosen=1024
+  if [[ "$probe_mbs" == <-> && "$probe_mbs" -gt 0 ]]; then
+    if (( probe_mbs < 80 )); then chosen=256
+    elif (( probe_mbs < 250 )); then chosen=1024
+    elif (( probe_mbs < 700 )); then chosen=3072
+    else chosen=5120; fi
+    STORAGE_SIZE_RULE="auto by probe (other storage): write probe ${probe_mbs} MB/s -> ${chosen} MiB (fast storage gets a larger file)"
+    STORAGE_SIZE_PROBE="${probe_mbs} MB/s write probe; probe file deleted"
+  else
+    STORAGE_SIZE_RULE="auto fallback (other storage): probe failed -> ${chosen} MiB"
+    STORAGE_SIZE_PROBE="probe failed"
+  fi
+  RESOLVED_SIZE_MB="$chosen"
+}
+
 run_storage_test() {
   section "Storage Speed Test"
 
-  local size_mb="$STORAGE_TEST_MB" dir avail_mb
+  local dir avail_mb size_mb
   dir="${TMPDIR:-/tmp}"
   dir="${dir%/}"
   [[ -d "$dir" ]] || dir="/tmp"
+  if [[ -z "${STORAGE_TYPE:-}" ]]; then
+    detect_storage_details ""
+  fi
+  resolve_storage_test_size "$dir"
+  size_mb="$RESOLVED_SIZE_MB"
   avail_mb="$(df -m "$dir" 2>/dev/null | awk 'NR==2 { print $4 }')"
   [[ "$avail_mb" == <-> ]] || avail_mb=0
   local need_mb=$(( size_mb + 512 ))
 
+  row "Storage Type" "$(storage_type_label "$STORAGE_TYPE")"
+  row "Drive Model" "${STORAGE_MODEL:-N/A}"
+  row "Drive Serial" "${STORAGE_SERIAL:-N/A}"
+  row "NAND Maker" "${STORAGE_NAND:-N/A (not exposed by macOS)}"
+  row "Drive Controller" "${STORAGE_CONTROLLER:-N/A}"
+  if [[ -n "$STORAGE_VENDOR" ]]; then
+    row "Drive Vendor" "$STORAGE_VENDOR"
+  fi
   row "Test Size" "${size_mb} MiB ($(awk -v m="$size_mb" 'BEGIN { printf "%.1f", m/1024 }') GiB)"
+  row "Size Rule" "${STORAGE_SIZE_RULE:-auto}"
+  if [[ -n "$STORAGE_SIZE_PROBE" ]]; then
+    row "Size Probe" "$STORAGE_SIZE_PROBE"
+  fi
   row "Target Folder" "$dir"
 
   if (( avail_mb < need_mb )); then
@@ -2224,6 +2411,7 @@ main() {
 
   if (( BENCH_MODE )); then
     init_redaction_terms
+    detect_storage_details ""
     run_benchmark_suite
     build_benchmark_summary
     apply_redaction

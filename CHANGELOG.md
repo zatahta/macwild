@@ -16,6 +16,8 @@ All notable changes to macwild are documented here.
 - `install.sh`: installs a short `mw` command (symlink to `macwild.zsh`) into a writable directory on `PATH` so the audit can be started with just `mw` from any terminal.
 
 ### Changed
+- Storage benchmark size is now automatic by detected storage type: HDD 256 MiB (under 500 MB), eMMC 1024 MiB (1 GiB), UFS 3072 MiB (3 GiB), NVMe 5120 MiB (5 GiB). Other/unknown storage runs a 64 MiB write probe and scales the file size by probe speed. `--storage-size` remains an optional manual override.
+- Added drive detail reporting in Storage and Storage Speed Test sections: drive type, model, serial, NAND maker (when exposed), controller, vendor and firmware; storage serial joins `--redact` masking.
 - README quick start condensed to the short `mw` workflow.
 - Report files from `--output DIR` are now named `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` (the Mac's hostname, sanitized for filenames) instead of `macwild-YYYYMMDD-HHMMSS.*`. Under `--redact` the device tag is `REDACTED`.
 

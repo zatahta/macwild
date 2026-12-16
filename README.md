@@ -37,7 +37,7 @@ mw --deep                  # deeper check (non-redacted, real identifiers)
 mw --deep --redact         # deeper check, identifiers masked
 mw --output ~/Desktop/mac-report           # non-redacted reports (.log/.json/.html/.csv)
 mw --redact --output ~/Desktop/mac-report  # redacted reports (identifiers masked)
-mw --storage-test          # 2 GiB temp-file storage speed test + score
+mw --storage-test          # auto-sized storage speed test + score
 mw --ram-test              # RAM bandwidth + integrity pattern test + score
 mw --stress-test           # 30s all-core CPU stress test + score
 mw --benchmark             # storage + RAM + CPU tests + overall device score
@@ -53,8 +53,8 @@ See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional 
 | `--deep` | Adds installed apps, launch agents/daemons, system extensions, third-party kexts, listening ports, network route/DNS, shares, printers, VPNs and top processes. |
 | `--redact` | Masks serial numbers, hardware UUID/UDID, battery/SSD/Bluetooth/Wi-Fi MAC, computer/host names, user names and home paths, UUIDs, IPv4 addresses, camera/audio device personal names, and more in terminal and all file outputs. |
 | `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-MacBook-Air_20261215-193455.log`; uses `REDACTED` when `--redact` is set). |
-| `--storage-test` | Test-only mode: 2 GiB temp-file storage speed test (write direct + read direct) with a storage score. |
-| `--storage-size SIZE` | Storage test size: `2G` (default), `2048M` or `2048` (64-16384 MiB). |
+| `--storage-test` | Test-only mode: auto-sized temp-file storage speed test (write direct + read direct) with a storage score. |
+| `--storage-size SIZE` | Optional storage test size override: e.g. `2G`, `2048M` or `2048` (64-16384 MiB). Default is auto by storage type. |
 | `--ram-test` | Test-only mode: RAM stats, copy-bandwidth benchmark and pattern/copy integrity check with a RAM score. |
 | `--stress-test` | Test-only mode: all-core CPU stress test with early/late throughput comparison and CPU score. |
 | `--stress-seconds N` | CPU stress duration in seconds (5-600, default 30). |
@@ -79,6 +79,12 @@ Benchmark flags run **only** the requested tests (not the full audit), write a t
 | 0-24 | Bad |
 
 **Reference scores:** MacBook Air M2 (8 GB, macOS 27.2.1): **57 (Good)** · Samsung Galaxy S20 5G (Android 16): **42 (Average)**. Scores are a relative performance index calibrated against those reference devices; compare devices using the same flags/tool.
+
+### Automatic storage test size & drive details
+
+`--storage-test` (and storage test in `--benchmark`) detects storage type and picks temp-file size automatically: HDD 256 MiB (under 500 MB), eMMC 1024 MiB (1 GiB), UFS 3072 MiB (3 GiB), NVMe 5120 MiB (5 GiB). For any other/unknown type a 64 MiB write probe picks 256/1024/3072/5120 MiB by speed (< 80 / < 250 / < 700 / ≥ 700 MB/s). Temporary test and probe files in `$TMPDIR` (or `/tmp`) are deleted after testing (also on interrupt). Override with `--storage-size`.
+
+Storage output lists drive type, model, serial, NAND maker (when exposed; usually `N/A` on macOS for Apple SSDs), controller, vendor and firmware. On Apple Silicon the internal Apple SSD reports as NVMe with the `Apple SSD Controller`.
 
 Other useful checks to learn more about hardware condition: `mw --deep` (NVMe SMART wear/temp/unsafe shutdowns, battery health, panics, security), `sudo mw --deep --no-benchmark` (SoC die temps/fans via powermetrics), and `memtester` for a deeper RAM pattern test (the script offers to install it via Homebrew with your permission when interactive; otherwise it skips only that optional section).
 
