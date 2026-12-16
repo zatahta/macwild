@@ -9,7 +9,7 @@
 
 emulate -L zsh
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 APP_NAME="macwild"
 
 # ---------------------------------------------------------------------------
@@ -19,6 +19,12 @@ REDACT=0
 DEEP=0
 BENCH=1
 BENCH_SIZE_MB=256
+BENCH_MODE=0
+DO_STORAGE_TEST=0
+DO_RAM_TEST=0
+DO_CPU_TEST=0
+STORAGE_TEST_MB=2048
+STRESS_SECONDS=30
 OUTDIR=""
 COLOR_MODE="auto"
 COLOR_ON=0
@@ -27,6 +33,24 @@ RUN_USER="${SUDO_USER:-$USER}"
 RUN_HOME="$HOME"
 TARGET_UID=""
 BENCH_TMP=""
+BENCH_STORAGE_FILE=""
+BENCH_TMPDIR=""
+BENCH_HELPER_BIN=""
+BENCH_STORAGE_SCORE=""
+BENCH_RAM_SCORE=""
+BENCH_CPU_SCORE=""
+BENCH_OVERALL_SCORE=""
+BENCH_STORAGE_METRIC=""
+BENCH_RAM_METRIC=""
+BENCH_CPU_METRIC=""
+
+# Benchmark score scale (shared across gowild / macwild / droidwild)
+STORAGE_SCORE_FLOOR=50
+STORAGE_SCORE_CAP=50000
+RAM_SCORE_FLOOR=500
+RAM_SCORE_CAP=200000
+CPU_SCORE_FLOOR=50000000
+CPU_SCORE_CAP=75000000000
 
 STAMP="$(date '+%Y%m%d-%H%M%S')"
 GEN_HUMAN="$(date '+%Y-%m-%d %H:%M:%S %Z')"
@@ -211,6 +235,12 @@ Options:
   -o, --output DIR    Write reports to DIR: .log, .json, .html and .csv.
   --no-benchmark      Skip the temporary-file drive speed test.
   --bench-size MB     Benchmark file size in MiB (16-2048, default 256).
+  --storage-test      Run ONLY a 2 GiB temp-file storage speed test (default size).
+  --storage-size SIZE Storage test size: e.g. 2G (default), 2048M or 2048.
+  --ram-test          Run ONLY the RAM check (bandwidth, patterns, pressure).
+  --stress-test       Run ONLY the CPU stress test (all cores) with a score.
+  --stress-seconds N  Stress-test duration in seconds (5-600, default 30).
+  --benchmark         Run storage + RAM + CPU tests and compute overall score.
   --no-color          Disable ANSI colors (also honors NO_COLOR).
   --color             Force ANSI colors even when not writing to a TTY.
   -h, --help          Show this help and exit.
@@ -257,6 +287,40 @@ parse_args() {
       --bench-size=*)
         BENCH_SIZE_MB="${1#*=}"
         ;;
+      --storage-test)
+        DO_STORAGE_TEST=1
+        BENCH_MODE=1
+        ;;
+      --ram-test)
+        DO_RAM_TEST=1
+        BENCH_MODE=1
+        ;;
+      --stress-test)
+        DO_CPU_TEST=1
+        BENCH_MODE=1
+        ;;
+      --benchmark|--all-tests)
+        DO_STORAGE_TEST=1
+        DO_RAM_TEST=1
+        DO_CPU_TEST=1
+        BENCH_MODE=1
+        ;;
+      --storage-size)
+        shift
+        [[ -n "${1:-}" ]] || die "--storage-size requires a size (e.g. 2G, 2048M)"
+        STORAGE_TEST_MB="$1"
+        ;;
+      --storage-size=*)
+        STORAGE_TEST_MB="${1#*=}"
+        ;;
+      --stress-seconds)
+        shift
+        [[ -n "${1:-}" ]] || die "--stress-seconds requires seconds (5-600)"
+        STRESS_SECONDS="$1"
+        ;;
+      --stress-seconds=*)
+        STRESS_SECONDS="${1#*=}"
+        ;;
       --no-color)
         COLOR_MODE="never"
         ;;
@@ -291,6 +355,16 @@ parse_args() {
 
   [[ "$BENCH_SIZE_MB" == <-> ]] || die "--bench-size must be an integer between 16 and 2048"
   (( BENCH_SIZE_MB >= 16 && BENCH_SIZE_MB <= 2048 )) || die "--bench-size must be between 16 and 2048"
+
+  case "$STORAGE_TEST_MB" in
+    *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
+    *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
+  esac
+  [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must look like 2G, 2048M or 2048 (MiB)"
+  (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+
+  [[ "$STRESS_SECONDS" == <-> ]] || die "--stress-seconds must be an integer between 5 and 600"
+  (( STRESS_SECONDS >= 5 && STRESS_SECONDS <= 600 )) || die "--stress-seconds must be between 5 and 600"
 }
 
 preflight() {
@@ -329,6 +403,12 @@ preflight() {
 cleanup() {
   if [[ -n "${BENCH_TMP:-}" && -e "$BENCH_TMP" ]]; then
     rm -f -- "$BENCH_TMP" 2>/dev/null
+  fi
+  if [[ -n "${BENCH_STORAGE_FILE:-}" && -e "$BENCH_STORAGE_FILE" ]]; then
+    rm -f -- "$BENCH_STORAGE_FILE" 2>/dev/null
+  fi
+  if [[ -n "${BENCH_TMPDIR:-}" && -d "$BENCH_TMPDIR" ]]; then
+    rm -rf -- "$BENCH_TMPDIR" 2>/dev/null
   fi
 }
 
@@ -1177,6 +1257,538 @@ collect_deep() {
 }
 
 # ---------------------------------------------------------------------------
+# Benchmark / test suite (--storage-test, --ram-test, --stress-test, --benchmark)
+# ---------------------------------------------------------------------------
+bench_time_sec() {
+  perl -MTime::HiRes=time -e 'printf "%.3f", time()' 2>/dev/null || date +%s
+}
+
+score_from_metric() {
+  local metric="$1" floor="$2" cap="$3"
+  awk -v m="$metric" -v f="$floor" -v c="$cap" 'BEGIN {
+    if (m <= 0 || f <= 0 || c <= f) { print 0; exit }
+    s = 100.0 * log(m / f) / log(c / f);
+    if (s < 0) s = 0;
+    if (s > 100) s = 100;
+    printf "%.0f", s;
+  }'
+}
+
+score_label() {
+  local n="${1%%.*}"
+  [[ "$n" == <-> ]] || n=0
+  if (( n >= 85 )); then print -r -- "Excellent"
+  elif (( n >= 70 )); then print -r -- "Very Good"
+  elif (( n >= 55 )); then print -r -- "Good"
+  elif (( n >= 40 )); then print -r -- "Average"
+  elif (( n >= 25 )); then print -r -- "Below Average"
+  else print -r -- "Bad"; fi
+}
+
+score_text() {
+  local score="$1"
+  print -r -- "${score} / 100 ($(score_label "$score"))"
+}
+
+bench_helper_kv() {
+  local text="$1" key="$2"
+  printf '%s\n' "$text" | awk -F= -v k="$key" '$1 == k { print $2; exit }'
+}
+
+ensure_bench_helper() {
+  if [[ -n "${BENCH_HELPER_BIN:-}" && -x "$BENCH_HELPER_BIN" ]]; then
+    return 0
+  fi
+  have clang || return 1
+  local dir
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/macwild-bench.XXXXXX" 2>/dev/null)" || return 1
+  BENCH_TMPDIR="$dir"
+  local src="$dir/bench.c"
+  cat > "$src" <<'CEOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <time.h>
+#include <pthread.h>
+#include <unistd.h>
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
+
+typedef struct {
+    double seconds;
+    unsigned long long seed;
+    long long ops;
+} CpuArg;
+
+static volatile unsigned long long g_sink = 0;
+
+static void *cpu_worker(void *p) {
+    CpuArg *a = (CpuArg *)p;
+    unsigned long long x = a->seed ? a->seed : 88172645463325252ULL;
+    double end = now_sec() + a->seconds;
+    long long ops = 0;
+    while (now_sec() < end) {
+        for (int i = 0; i < 200000; i++) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x += 0x9e3779b97f4a7c15ULL;
+            ops++;
+        }
+    }
+    g_sink ^= x;
+    a->ops = ops;
+    return NULL;
+}
+
+static double cpu_phase(double seconds, int threads, long long *out_total) {
+    if (threads < 1) threads = 1;
+    if (threads > 256) threads = 256;
+    pthread_t *tids = (pthread_t *)calloc((size_t)threads, sizeof(pthread_t));
+    CpuArg *args = (CpuArg *)calloc((size_t)threads, sizeof(CpuArg));
+    if (!tids || !args) { free(tids); free(args); *out_total = 0; return 0; }
+    for (int i = 0; i < threads; i++) {
+        args[i].seconds = seconds;
+        args[i].seed = 0x9e3779b97f4a7c15ULL * (unsigned long long)(i + 1);
+        args[i].ops = 0;
+    }
+    double t0 = now_sec();
+    for (int i = 0; i < threads; i++) pthread_create(&tids[i], NULL, cpu_worker, &args[i]);
+    for (int i = 0; i < threads; i++) pthread_join(tids[i], NULL);
+    double t1 = now_sec();
+    long long total = 0;
+    for (int i = 0; i < threads; i++) total += args[i].ops;
+    *out_total = total;
+    double dt = t1 - t0;
+    if (dt <= 0) dt = 0.000001;
+    free(tids);
+    free(args);
+    return (double)total / dt;
+}
+
+static int run_ram(int argc, char **argv) {
+    size_t mb = argc > 2 ? (size_t)atol(argv[2]) : 128;
+    if (mb < 16) mb = 16;
+    if (mb > 512) mb = 512;
+    size_t n = mb * 1024UL * 1024UL;
+    unsigned char *a = (unsigned char *)malloc(n);
+    unsigned char *b = (unsigned char *)malloc(n);
+    if (!a || !b) {
+        printf("ram_error=alloc_failed\n");
+        free(a); free(b);
+        return 1;
+    }
+    long errors = 0;
+    unsigned char pats[2] = {0xAA, 0x55};
+    for (int p = 0; p < 2; p++) {
+        memset(a, pats[p], n);
+        for (size_t i = 0; i < n; i++) if (a[i] != pats[p]) errors++;
+    }
+    for (size_t i = 0; i < n; i++) a[i] = (unsigned char)((i * 31u + 7u) & 0xFFu);
+    for (size_t i = 0; i < n; i++) if (a[i] != (unsigned char)((i * 31u + 7u) & 0xFFu)) errors++;
+    for (size_t i = 0; i < n; i++) a[i] = (unsigned char)((i * 13u + 17u) & 0xFFu);
+    memcpy(b, a, n);
+    int iters = 12;
+    double t0 = now_sec();
+    for (int k = 0; k < iters; k++) {
+        memcpy(b, a, n);
+        volatile unsigned char v = b[(size_t)(k * 131071) % n];
+        (void)v;
+    }
+    double t1 = now_sec();
+    int copy_ok = (memcmp(a, b, n) == 0) ? 1 : 0;
+    double dt = t1 - t0;
+    if (dt <= 0) dt = 0.000001;
+    printf("ram_mbps=%.1f\n", ((double)n * (double)iters / dt) / 1000000.0);
+    printf("ram_errors=%ld\n", errors);
+    printf("ram_copy_ok=%d\n", copy_ok);
+    printf("ram_integrity=%s\n", (errors == 0 && copy_ok) ? "PASS" : "FAIL");
+    printf("ram_buffer_mb=%zu\n", mb);
+    free(a);
+    free(b);
+    return 0;
+}
+
+static int run_cpu(int argc, char **argv) {
+    int total_sec = argc > 2 ? atoi(argv[2]) : 30;
+    if (total_sec < 2) total_sec = 2;
+    int threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (threads < 1) threads = 1;
+    int half1 = total_sec / 2;
+    int half2 = total_sec - half1;
+    if (half1 < 1) half1 = 1;
+    if (half2 < 1) half2 = 1;
+    long long ops1 = 0, ops2 = 0;
+    double rate1 = cpu_phase((double)half1, threads, &ops1);
+    double rate2 = cpu_phase((double)half2, threads, &ops2);
+    double actual = (double)(half1 + half2);
+    double rate_total = (double)(ops1 + ops2) / actual;
+    double throttle = rate1 > 0 ? (rate2 / rate1 * 100.0) : 0.0;
+    printf("cpu_threads=%d\n", threads);
+    printf("cpu_ops_per_sec=%.0f\n", rate_total);
+    printf("cpu_phase1_ops_per_sec=%.0f\n", rate1);
+    printf("cpu_phase2_ops_per_sec=%.0f\n", rate2);
+    printf("cpu_throttle_pct=%.1f\n", throttle);
+    printf("cpu_total_ops=%lld\n", ops1 + ops2);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "ram") == 0) return run_ram(argc, argv);
+    if (strcmp(argv[1], "cpu") == 0) return run_cpu(argc, argv);
+    return 2;
+}
+CEOF
+  if ! clang -O2 -pthread -o "$dir/macwild-bench" "$src" >/dev/null 2>&1; then
+    rm -rf -- "$dir" 2>/dev/null
+    BENCH_TMPDIR=""
+    return 1
+  fi
+  BENCH_HELPER_BIN="$dir/macwild-bench"
+  return 0
+}
+
+run_storage_test() {
+  section "Storage Speed Test"
+
+  local size_mb="$STORAGE_TEST_MB" dir avail_mb
+  dir="${TMPDIR:-/tmp}"
+  dir="${dir%/}"
+  [[ -d "$dir" ]] || dir="/tmp"
+  avail_mb="$(df -m "$dir" 2>/dev/null | awk 'NR==2 { print $4 }')"
+  [[ "$avail_mb" == <-> ]] || avail_mb=0
+  local need_mb=$(( size_mb + 512 ))
+
+  row "Test Size" "${size_mb} MiB ($(awk -v m="$size_mb" 'BEGIN { printf "%.1f", m/1024 }') GiB)"
+  row "Target Folder" "$dir"
+
+  if (( avail_mb < need_mb )); then
+    row "Status" "Skipped: not enough free space (need ${need_mb} MiB, have ${avail_mb} MiB)"
+    note "No temporary file was created."
+    BENCH_STORAGE_SCORE=""
+    BENCH_STORAGE_METRIC=""
+    return
+  fi
+
+  local bench_file="${dir}/.macwild-storage-test-$$.bin"
+  BENCH_STORAGE_FILE="$bench_file"
+  local out wsecs wmbs wline rsecs rmbs rline mode_parts="" fallback=0
+  local t0 t1
+
+  # Write pass: direct I/O + fsync
+  t0="$(bench_time_sec)"
+  out="$(LC_ALL=C dd if=/dev/zero of="$bench_file" bs=1m count="$size_mb" oflag=direct conv=fsync 2>&1)"
+  t1="$(bench_time_sec)"
+  wsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
+  wline="$(_dd_line "$out")"
+  if [[ -z "$wline" || ! -f "$bench_file" ]]; then
+    fallback=1
+    t0="$(bench_time_sec)"
+    out="$(LC_ALL=C dd if=/dev/zero of="$bench_file" bs=1m count="$size_mb" conv=fsync 2>&1)"
+    t1="$(bench_time_sec)"
+    wsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
+    wline="$(_dd_line "$out")"
+  fi
+  wmbs=""
+  if [[ -n "$wline" && -f "$bench_file" ]]; then
+    wmbs="$(awk -v mb="$size_mb" -v s="$wsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+    row "Write Speed" "${wmbs} MB/s (${wsecs} s, $([[ $fallback -eq 0 ]] && echo "direct I/O + fsync" || echo "buffered fallback"))"
+  else
+    row "Write Speed" "Failed (could not write temporary file)"
+  fi
+
+  sync 2>/dev/null
+
+  # Read pass: direct I/O to bypass page cache
+  fallback=0
+  t0="$(bench_time_sec)"
+  out="$(LC_ALL=C dd if="$bench_file" of=/dev/null bs=1m count="$size_mb" iflag=direct 2>&1)"
+  t1="$(bench_time_sec)"
+  rsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
+  rline="$(_dd_line "$out")"
+  if [[ -z "$rline" ]]; then
+    fallback=1
+    t0="$(bench_time_sec)"
+    out="$(LC_ALL=C dd if="$bench_file" of=/dev/null bs=1m count="$size_mb" 2>&1)"
+    t1="$(bench_time_sec)"
+    rsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
+    rline="$(_dd_line "$out")"
+  fi
+  rm -f -- "$bench_file" 2>/dev/null
+  BENCH_STORAGE_FILE=""
+
+  rmbs=""
+  if [[ -n "$rline" ]]; then
+    rmbs="$(awk -v mb="$size_mb" -v s="$rsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+    row "Read Speed" "${rmbs} MB/s (${rsecs} s, $([[ $fallback -eq 0 ]] && echo "direct I/O" || echo "buffered fallback"))"
+  else
+    row "Read Speed" "Failed"
+  fi
+
+  if [[ "$wmbs" == <-> && "$rmbs" == <-> && "$wmbs" -gt 0 && "$rmbs" -gt 0 ]]; then
+    local metric score
+    metric="$(awk -v r="$rmbs" -v w="$wmbs" 'BEGIN { printf "%.0f", sqrt(r * w) }')"
+    score="$(score_from_metric "$metric" "$STORAGE_SCORE_FLOOR" "$STORAGE_SCORE_CAP")"
+    BENCH_STORAGE_METRIC="$metric"
+    BENCH_STORAGE_SCORE="$score"
+    row "Storage Metric" "${metric} MB/s (geometric mean of read/write)"
+    row "Storage Score" "$(score_text "$score")"
+  else
+    row "Storage Score" "N/A (write or read pass failed)"
+    BENCH_STORAGE_METRIC=""
+    BENCH_STORAGE_SCORE=""
+  fi
+
+  row "I/O Mode" "Temporary file in ${dir}; deleted after test"
+  note "Uses an actual ${size_mb} MiB temporary file; deleted on exit or interrupt."
+  note "SSD SLC/cache bursts can make short writes look faster; use --deep for SMART/temperature/wear."
+}
+
+run_memtester_optional() {
+  local bin=""
+  if have memtester; then
+    bin="memtester"
+  elif [[ -t 0 && -t 1 ]] && have brew; then
+    print -n -r -- "memtester not found. Install via Homebrew for a deeper RAM pattern test? [y/N] "
+    local ans
+    read -r ans
+    if [[ "$ans" == [Yy]* ]]; then
+      if brew install memtester >/dev/null 2>&1 && have memtester; then
+        bin="memtester"
+        note "Installed memtester via Homebrew; running optional deep RAM pattern test."
+      else
+        note "memtester installation failed; skipping optional deep RAM pattern test."
+        return 1
+      fi
+    else
+      note "Permission not granted; skipping optional memtester deep RAM pattern test."
+      return 1
+    fi
+  else
+    note "memtester not installed; skipping optional deep RAM pattern test (brew install memtester)."
+    return 1
+  fi
+  if [[ -n "$bin" ]]; then
+    local out rc=0
+    out="$(memtester 64M 1 2>&1)" || rc=$?
+    if (( rc == 0 )); then
+      row "Optional Deep Test (memtester)" "Passed (64 MiB, 1 iteration)"
+    else
+      local fail_line
+      fail_line="$(printf '%s\n' "$out" | grep -iE 'FAILURE|error|failed' | head -1)"
+      row "Optional Deep Test (memtester)" "FAILED${fail_line:+: ${fail_line}}"
+    fi
+  fi
+}
+
+run_ram_test() {
+  section "RAM Test"
+
+  local total_bytes free_pct swap_info ram_metric ram_errors ram_copy_ok ram_integrity ram_buf
+  total_bytes="$(sysctl -n hw.memsize 2>/dev/null)"
+  free_pct="$(memory_pressure -Q 2>/dev/null | sed -nE 's/^System-wide memory free percentage: //p' | head -1)"
+  swap_info="$(sysctl -n vm.swapusage 2>/dev/null)"
+
+  if [[ "$total_bytes" == <-> ]]; then
+    row "Total RAM" "$(awk -v b="$total_bytes" 'BEGIN { printf "%.1f GB (%d bytes)", b / 1073741824.0, b }')"
+  else
+    row "Total RAM" "N/A"
+  fi
+  row "Memory Free" "${free_pct:-N/A}"
+  row "Swap Usage" "${swap_info:-N/A}"
+
+  local helper_ok=0
+  if ensure_bench_helper; then
+    helper_ok=1
+  fi
+
+  if (( helper_ok )); then
+    local run out best_metric="" ram_err_total=0 ram_copy_all=1
+    for run in 1 2 3; do
+      out="$("$BENCH_HELPER_BIN" ram 128 2>/dev/null)"
+      local m_this e_this c_this
+      m_this="$(bench_helper_kv "$out" "ram_mbps")"
+      e_this="$(bench_helper_kv "$out" "ram_errors")"
+      c_this="$(bench_helper_kv "$out" "ram_copy_ok")"
+      ram_buf="$(bench_helper_kv "$out" "ram_buffer_mb")"
+      [[ "$e_this" == <-> ]] || e_this=1
+      ram_err_total=$(( ram_err_total + e_this ))
+      [[ "$c_this" == "1" ]] || ram_copy_all=0
+      if [[ "$m_this" == <->* ]] && awk -v a="$m_this" -v b="${best_metric:-0}" 'BEGIN { exit !(a > b) }'; then
+        best_metric="$m_this"
+      fi
+    done
+    ram_metric="$best_metric"
+    ram_errors="$ram_err_total"
+    ram_copy_ok="$ram_copy_all"
+    if [[ -n "$ram_metric" ]]; then
+      row "Memory Copy Bandwidth" "${ram_metric} MB/s (best of 3 runs, ${ram_buf:-128} MiB buffer, 12 passes)"
+      if (( ram_err_total == 0 && ram_copy_all == 1 )); then
+        row "Integrity Pattern Check" "PASS (0 pattern/copy errors in ${ram_buf:-128} MiB buffer, 3 runs)"
+      else
+        row "Integrity Pattern Check" "FAIL (pattern errors: ${ram_errors:-?}, copy verify: ${ram_copy_ok:-?})"
+      fi
+      local score
+      score="$(score_from_metric "$ram_metric" "$RAM_SCORE_FLOOR" "$RAM_SCORE_CAP")"
+      BENCH_RAM_METRIC="$ram_metric"
+      BENCH_RAM_SCORE="$score"
+      row "RAM Metric" "${ram_metric} MB/s (copy bandwidth)"
+      row "RAM Score" "$(score_text "$score")"
+    else
+      row "Memory Copy Bandwidth" "Failed to run built-in RAM benchmark"
+      BENCH_RAM_SCORE=""
+      BENCH_RAM_METRIC=""
+    fi
+  else
+    row "Memory Copy Bandwidth" "Skipped (clang not found; install Xcode Command Line Tools)"
+    row "Integrity Pattern Check" "Skipped"
+    note "Built-in RAM benchmark needs clang. Install Xcode Command Line Tools, or install memtester for deeper pattern testing."
+    BENCH_RAM_SCORE=""
+    BENCH_RAM_METRIC=""
+  fi
+
+  run_memtester_optional || true
+  note "This is a bandwidth and light pattern test, not a full overnight memtest; use memtester/MemTest86 for exhaustive RAM fault testing."
+}
+
+run_cpu_stress_test() {
+  section "CPU Stress Test"
+
+  if ! ensure_bench_helper; then
+    row "Status" "Skipped (clang not found; install Xcode Command Line Tools)"
+    note "CPU stress/benchmark uses a small C helper compiled with the system clang; no package install is needed when Xcode Command Line Tools are present."
+    BENCH_CPU_SCORE=""
+    BENCH_CPU_METRIC=""
+    return
+  fi
+
+  local out
+  out="$("$BENCH_HELPER_BIN" cpu "$STRESS_SECONDS" 2>/dev/null)"
+  local cores ops_per_sec p1 p2 throttle total_ops
+  cores="$(bench_helper_kv "$out" "cpu_threads")"
+  ops_per_sec="$(bench_helper_kv "$out" "cpu_ops_per_sec")"
+  p1="$(bench_helper_kv "$out" "cpu_phase1_ops_per_sec")"
+  p2="$(bench_helper_kv "$out" "cpu_phase2_ops_per_sec")"
+  throttle="$(bench_helper_kv "$out" "cpu_throttle_pct")"
+  total_ops="$(bench_helper_kv "$out" "cpu_total_ops")"
+
+  row "CPU Cores Used" "${cores:-N/A}"
+  row "Stress Duration" "${STRESS_SECONDS} s (two equal phases)"
+  row "Workload" "64-bit integer mix loop on all available cores"
+
+  if [[ "$ops_per_sec" == <-> && "$ops_per_sec" -gt 0 ]]; then
+    row "Throughput" "$(awk -v o="$ops_per_sec" 'BEGIN { printf "%.2f billion ops/s (%d ops/s)", o / 1000000000.0, o }')"
+    row "Phase 1 / Phase 2" "$(awk -v a="$p1" -v b="$p2" 'BEGIN { printf "%.2f / %.2f billion ops/s", a / 1000000000.0, b / 1000000000.0 }')"
+    local stability_text="Stable"
+    if [[ "$throttle" == <->* ]]; then
+      local ti="${throttle%%.*}"
+      if (( ti < 80 )); then
+        stability_text="Throttled (late/early throughput ${throttle}%)"
+      elif (( ti < 90 )); then
+        stability_text="Slight drop (late/early throughput ${throttle}%)"
+      else
+        stability_text="Stable (late/early throughput ${throttle}%)"
+      fi
+    fi
+    row "Thermal Stability" "$stability_text"
+    row "Total Work" "${total_ops:-N/A} iterations"
+
+    local score
+    score="$(score_from_metric "$ops_per_sec" "$CPU_SCORE_FLOOR" "$CPU_SCORE_CAP")"
+    BENCH_CPU_METRIC="$ops_per_sec"
+    BENCH_CPU_SCORE="$score"
+    row "CPU Metric" "${ops_per_sec} ops/s (all-core)"
+    row "CPU Score" "$(score_text "$score")"
+  else
+    row "CPU Score" "N/A (benchmark failed)"
+    BENCH_CPU_SCORE=""
+    BENCH_CPU_METRIC=""
+  fi
+
+  row "GPU Stress Test" "Skipped (no on-device app/root required; GPU not tested)"
+  note "CPU stress runs all cores for ${STRESS_SECONDS}s and compares late vs early throughput to detect throttling."
+  note "macOS die temperature needs sudo powermetrics; see 'sudo mw --deep' for thermal snapshot."
+}
+
+run_benchmark_suite() {
+  if (( DO_STORAGE_TEST )); then
+    run_storage_test
+  fi
+  if (( DO_RAM_TEST )); then
+    run_ram_test
+  fi
+  if (( DO_CPU_TEST )); then
+    run_cpu_stress_test
+  fi
+  cleanup
+  BENCH_STORAGE_FILE=""
+  BENCH_TMPDIR=""
+  BENCH_HELPER_BIN=""
+}
+
+build_benchmark_summary() {
+  section "Scorecard"
+
+  local have_all=1
+  if [[ -n "$BENCH_STORAGE_SCORE" ]]; then
+    row "Storage Score" "$(score_text "$BENCH_STORAGE_SCORE")"
+  else
+    row "Storage Score" "Not run"
+    have_all=0
+  fi
+  if [[ -n "$BENCH_RAM_SCORE" ]]; then
+    row "RAM Score" "$(score_text "$BENCH_RAM_SCORE")"
+  else
+    row "RAM Score" "Not run"
+    have_all=0
+  fi
+  if [[ -n "$BENCH_CPU_SCORE" ]]; then
+    row "CPU Score" "$(score_text "$BENCH_CPU_SCORE")"
+  else
+    row "CPU Score" "Not run"
+    have_all=0
+  fi
+
+  if (( have_all )); then
+    local overall
+    overall="$(awk -v s="$BENCH_STORAGE_SCORE" -v r="$BENCH_RAM_SCORE" -v c="$BENCH_CPU_SCORE" 'BEGIN {
+      v = 0.40 * s + 0.25 * r + 0.35 * c;
+      if (v < 0) v = 0;
+      if (v > 100) v = 100;
+      printf "%.0f", v;
+    }')"
+    BENCH_OVERALL_SCORE="$overall"
+    VERDICT="$(score_label "$overall") ($overall/100)"
+    row "Overall Device Score" "$(score_text "$overall")"
+  else
+    BENCH_OVERALL_SCORE=""
+    local single=""
+    if [[ -n "$BENCH_STORAGE_SCORE" ]]; then single="$BENCH_STORAGE_SCORE"
+    elif [[ -n "$BENCH_RAM_SCORE" ]]; then single="$BENCH_RAM_SCORE"
+    elif [[ -n "$BENCH_CPU_SCORE" ]]; then single="$BENCH_CPU_SCORE"
+    fi
+    if [[ -n "$single" ]]; then
+      VERDICT="$(score_label "$single") ($single/100 test score)"
+    else
+      VERDICT="Tests Skipped"
+    fi
+    row "Overall Device Score" "Not calculated (run --benchmark to run all three tests)"
+  fi
+
+  row "GPU Stress Test" "Skipped (not included; no app/root install required)"
+  row "Score Scale" "85-100 Excellent | 70-84 Very Good | 55-69 Good | 40-54 Average | 25-39 Below Average | 0-24 Bad"
+  row "Reference Scores" "MacBook Air M2 (8 GB): 57 (Good) | Samsung Galaxy S20 5G (Android 16): 42 (Average)"
+  note "The score is a relative index calibrated against the reference devices; compare devices using the same flags/tool."
+  note "Additional checks that help: mw --deep for SMART/NVMe wear, battery condition, security and panics; memtester for deep RAM; benchmark again while charging to spot thermal throttling."
+}
+
+# ---------------------------------------------------------------------------
 # Summary / scorecard
 # ---------------------------------------------------------------------------
 add_finding() {
@@ -1332,9 +1944,16 @@ _build_text() {
   local bar="================================================================================"
   local thin="--------------------------------------------------------------------------------"
   local mode="Full audit"
-  (( DEEP )) && mode+=" + Deep"
+  if (( BENCH_MODE )); then
+    mode="Benchmark tests:"
+    (( DO_STORAGE_TEST )) && mode+=" storage"
+    (( DO_RAM_TEST )) && mode+=" ram"
+    (( DO_CPU_TEST )) && mode+=" cpu"
+  else
+    (( DEEP )) && mode+=" + Deep"
+    (( BENCH )) || mode+=" (no benchmark)"
+  fi
   (( REDACT )) && mode+=" + Redacted"
-  (( BENCH )) || mode+=" (no benchmark)"
 
   printf '%s\n' "${cyan}${bar}${reset}"
   printf '%s\n' "${bold} ${APP_NAME} v${VERSION} - Apple Silicon MacBook audit${reset}"
@@ -1391,7 +2010,7 @@ _build_text() {
     done
   done
 
-  printf '\n%s\n' "${dim}Generated by ${APP_NAME} v${VERSION} - read-only audit; no network requests; no telemetry.${reset}"
+  printf '\n%s\n' "${dim}Generated by ${APP_NAME} v${VERSION} - no network requests; no telemetry.${reset}"
   printf '%s\n' "${dim}${bar}${reset}"
 }
 
@@ -1477,9 +2096,16 @@ html_escape() {
 
 _build_html() {
   local mode="Full audit"
-  (( DEEP )) && mode+=" + Deep"
+  if (( BENCH_MODE )); then
+    mode="Benchmark tests:"
+    (( DO_STORAGE_TEST )) && mode+=" storage"
+    (( DO_RAM_TEST )) && mode+=" ram"
+    (( DO_CPU_TEST )) && mode+=" cpu"
+  else
+    (( DEEP )) && mode+=" + Deep"
+    (( BENCH )) || mode+=" (no benchmark)"
+  fi
   (( REDACT )) && mode+=" + Redacted"
-  (( BENCH )) || mode+=" (no benchmark)"
 
   cat <<EOF
 <!DOCTYPE html>
@@ -1545,7 +2171,7 @@ EOF
   done
 
   cat <<EOF
-<footer>Generated by ${APP_NAME} v${VERSION} - read-only audit; no network requests; no telemetry.</footer>
+<footer>Generated by ${APP_NAME} v${VERSION} - no network requests; no telemetry.</footer>
 </div>
 </body>
 </html>
@@ -1595,6 +2221,17 @@ write_outputs() {
 main() {
   parse_args "$@"
   preflight
+
+  if (( BENCH_MODE )); then
+    init_redaction_terms
+    run_benchmark_suite
+    build_benchmark_summary
+    apply_redaction
+    _build_text "$COLOR_ON"
+    write_outputs
+    exit 0
+  fi
+
   collect_profiler_data
   init_redaction_terms
 

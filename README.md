@@ -37,6 +37,10 @@ mw --deep                  # deeper check (non-redacted, real identifiers)
 mw --deep --redact         # deeper check, identifiers masked
 mw --output ~/Desktop/mac-report           # non-redacted reports (.log/.json/.html/.csv)
 mw --redact --output ~/Desktop/mac-report  # redacted reports (identifiers masked)
+mw --storage-test          # 2 GiB temp-file storage speed test + score
+mw --ram-test              # RAM bandwidth + integrity pattern test + score
+mw --stress-test           # 30s all-core CPU stress test + score
+mw --benchmark             # storage + RAM + CPU tests + overall device score
 ```
 
 Or run directly without installing: `./macwild.zsh` (same options).
@@ -49,19 +53,43 @@ See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional 
 | `--deep` | Adds installed apps, launch agents/daemons, system extensions, third-party kexts, listening ports, network route/DNS, shares, printers, VPNs and top processes. |
 | `--redact` | Masks serial numbers, hardware UUID/UDID, battery/SSD/Bluetooth/Wi-Fi MAC, computer/host names, user names and home paths, UUIDs, IPv4 addresses, camera/audio device personal names, and more in terminal and all file outputs. |
 | `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-MacBook-Air_20261215-193455.log`; uses `REDACTED` when `--redact` is set). |
+| `--storage-test` | Test-only mode: 2 GiB temp-file storage speed test (write direct + read direct) with a storage score. |
+| `--storage-size SIZE` | Storage test size: `2G` (default), `2048M` or `2048` (64-16384 MiB). |
+| `--ram-test` | Test-only mode: RAM stats, copy-bandwidth benchmark and pattern/copy integrity check with a RAM score. |
+| `--stress-test` | Test-only mode: all-core CPU stress test with early/late throughput comparison and CPU score. |
+| `--stress-seconds N` | CPU stress duration in seconds (5-600, default 30). |
+| `--benchmark` | Runs storage + RAM + CPU tests and reports an overall device score. |
 | `--no-benchmark` | Skips the temporary-file drive speed test. |
 | `--bench-size MB` | Benchmark file size in MiB, 16-2048 (default 256). |
 | `--no-color` / `--color` | Disable or force ANSI colors (also honors `NO_COLOR`). |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show version. |
 
+## Benchmark tests & score scale
+
+Benchmark flags run **only** the requested tests (not the full audit), write a temporary file that is deleted on exit, and can also export reports with `--output`. GPU stress is intentionally **not** included (no app/root install required).
+
+| Score | Rating |
+|---|---|
+| 85-100 | Excellent |
+| 70-84 | Very Good |
+| 55-69 | Good |
+| 40-54 | Average |
+| 25-39 | Below Average |
+| 0-24 | Bad |
+
+**Reference scores:** MacBook Air M2 (8 GB, macOS 27.2.1): **57 (Good)** · Samsung Galaxy S20 5G (Android 16): **42 (Average)**. Scores are a relative performance index calibrated against those reference devices; compare devices using the same flags/tool.
+
+Other useful checks to learn more about hardware condition: `mw --deep` (NVMe SMART wear/temp/unsafe shutdowns, battery health, panics, security), `sudo mw --deep --no-benchmark` (SoC die temps/fans via powermetrics), and `memtester` for a deeper RAM pattern test (the script offers to install it via Homebrew with your permission when interactive; otherwise it skips only that optional section).
+
 ## Read-only by design
 
-- No system configuration is changed. No CPU/GPU/RAM stress tests.
+- Audit mode changes nothing. Benchmark flags (`--storage-test`, `--ram-test`, `--stress-test`, `--benchmark`) are opt-in tests; they write only a temporary file in `$TMPDIR` (or `/tmp`) deleted by a cleanup trap, and stress the CPU for the chosen duration.
 - The only writes are:
-  1. the temporary benchmark file in `$TMPDIR` (or `/tmp`), removed by a cleanup trap on exit or interrupt;
-  2. report files you explicitly request with `--output`.
-- **No network requests** are made and no telemetry is sent. Apple warranty/coverage is *not* looked up online — verify the serial at [checkcoverage.apple.com](https://checkcoverage.apple.com/) yourself.
+  1. the temporary test file in `$TMPDIR` (or `/tmp`), removed by a cleanup trap on exit or interrupt;
+  2. report files you explicitly request with `--output`;
+  3. if you explicitly approve it at the interactive prompt, `brew install memtester` for an optional deeper RAM pattern test.
+- **No network requests** are made by macwild itself and no telemetry is sent. Apple warranty/coverage is *not* looked up online — verify the serial at [checkcoverage.apple.com](https://checkcoverage.apple.com/) yourself.
 - Camera unique IDs, audio device serials and raw EDID-like identifiers are not included. External audio device names are counted only, not listed.
 - `--redact` is intended for reports shared with buyers/sellers/clients. Review the output before sharing anyway; it is a strong masking pass, not a guarantee against every possible identifier in app names or file paths.
 

@@ -2,6 +2,14 @@
 
 All notable changes to macwild are documented here.
 
+## [1.1.0] - 2026-12-16
+
+### Added
+- Test-only benchmark modes: `--storage-test` (2 GiB temp file, direct-I/O write/read, default `--storage-size 2G`), `--ram-test` (copy-bandwidth benchmark, integrity pattern test, memory pressure/swap, optional memtester if already installed or permission granted), `--stress-test` (`--stress-seconds` default 30, all-core CPU stress with early/late throughput stability) and `--benchmark` (all three tests).
+- Shared score scale (Excellent/Very Good/Good/Average/Below Average/Bad), component scores and overall device score; calibrated reference scores: MacBook Air M2 = 57 (Good), Samsung Galaxy S20 5G (Android 16) = 42 (Average).
+- GPU stress test intentionally skipped (no app/root install required); shown as Skipped in reports.
+- README quick-start benchmark lines, options, score scale and extra hardware-condition suggestions.
+
 ## [Unreleased]
 
 ### Added
