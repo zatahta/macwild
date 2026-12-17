@@ -29,7 +29,7 @@ jobs:
 
       - name: Check no network tools used
         run: |
-          if grep -nE '\b(curl|wget|nc|ncat|ssh)\b[[:space:]]' macwild.zsh | grep -v '^.*#'; then
+          if grep -nE '(^|[^[:alnum:]_-])(curl|wget|nc|ncat|ssh)[[:space:]]' macwild.zsh | grep -v '^.*#'; then
             echo "Network command references found; macwild must remain offline"
             exit 1
           fi
