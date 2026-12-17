@@ -30,6 +30,14 @@ Whether you are buying a second-hand MacBook Air, reselling a refurbished MacBoo
 
 ## Quick start
 
+Fresh Mac with no repo downloaded — one-line install (downloads `macwild.zsh` and adds the `mw` command to PATH):
+
+```zsh
+curl -fsSL https://raw.githubusercontent.com/zatahta/macwild/main/install.sh | zsh
+```
+
+Or from a cloned repo:
+
 ```zsh
 ./install.sh               # one-time: adds the short `mw` command to your PATH
 mw                         # full audit
@@ -43,8 +51,10 @@ mw --stress-test           # 30s all-core CPU stress test + score
 mw --benchmark             # storage + RAM + CPU tests + overall device score
 ```
 
-Or run directly without installing: `./macwild.zsh` (same options).
+Or run directly without installing: `git clone https://github.com/zatahta/macwild.git && cd macwild && ./macwild.zsh` (same options).
 See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional `sudo` extras.
+
+**Dependencies:** macwild needs no external runtime files — it uses built-in macOS tools and embeds its C benchmark helper source (compiled on demand with the system `clang` when Xcode Command Line Tools are present). Optional tools: `smartctl` / `memtester` (installed via Homebrew only with your permission when interactive; otherwise that optional section is skipped) and `sudo` for `bputil`/`powermetrics` extras.
 
 ## Options
 

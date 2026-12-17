@@ -9,7 +9,25 @@ set -e
 emulate -L zsh
 
 src="${0:A:h}/macwild.zsh"
-[[ -f "$src" ]] || { print -u2 -- "install.sh: macwild.zsh not found next to install.sh"; exit 1; }
+if [[ ! -f "$src" ]]; then
+  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/macwild"
+  if ! mkdir -p -- "$data_dir" 2>/dev/null; then
+    print -u2 -- "install.sh: could not create $data_dir"
+    exit 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    print -u2 -- "install.sh: macwild.zsh not found locally and curl is unavailable for download."
+    exit 1
+  fi
+  print -r -- "Downloading macwild.zsh from GitHub..."
+  if ! curl -fsSL --retry 3 -o "$data_dir/macwild.zsh.tmp" "https://raw.githubusercontent.com/zatahta/macwild/main/macwild.zsh"; then
+    rm -f -- "$data_dir/macwild.zsh.tmp" 2>/dev/null
+    print -u2 -- "install.sh: failed to download macwild.zsh. Check internet access and retry."
+    exit 1
+  fi
+  mv -f -- "$data_dir/macwild.zsh.tmp" "$data_dir/macwild.zsh"
+  src="$data_dir/macwild.zsh"
+fi
 chmod +x "$src"
 
 choose_dir() {
