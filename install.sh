@@ -8,8 +8,9 @@ set -e
 
 emulate -L zsh
 
-src="${0:A:h}/macwild.zsh"
-if [[ ! -f "$src" ]]; then
+script_path="${0:A}"
+src="${script_path:h}/macwild.zsh"
+if [[ "${script_path:t}" != "install.sh" || ! -f "$src" ]]; then
   data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/macwild"
   if ! mkdir -p -- "$data_dir" 2>/dev/null; then
     print -u2 -- "install.sh: could not create $data_dir"

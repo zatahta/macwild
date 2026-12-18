@@ -54,7 +54,7 @@ mw --benchmark             # storage + RAM + CPU tests + overall device score
 Or run directly without installing: `git clone https://github.com/zatahta/macwild.git && cd macwild && ./macwild.zsh` (same options).
 See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional `sudo` extras.
 
-**Dependencies:** macwild needs no external runtime files — it uses built-in macOS tools and embeds its C benchmark helper source (compiled on demand with the system `clang` when Xcode Command Line Tools are present). Optional tools: `smartctl` / `memtester` (installed via Homebrew only with your permission when interactive; otherwise that optional section is skipped) and `sudo` for `bputil`/`powermetrics` extras.
+**Dependencies:** macwild needs no external runtime files — it uses built-in macOS tools and embeds its C benchmark helper source (compiled on demand with the system `clang` when Xcode Command Line Tools are present). Optional tools: `smartctl` / `memtester` (installed via Homebrew only with your permission when interactive; skipped in non-interactive runs, under `sudo`, or with `--no-prompt`) and `sudo` for `bputil`/`powermetrics` extras.
 
 ## Options
 
@@ -64,7 +64,8 @@ See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional 
 | `--redact` | Masks serial numbers, hardware UUID/UDID, battery/SSD/Bluetooth/Wi-Fi MAC, computer/host names, user names and home paths, UUIDs, IPv4 addresses, camera/audio device personal names, and more in terminal and all file outputs. |
 | `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-MacBook-Air_20261215-193455.log`; uses `REDACTED` when `--redact` is set). |
 | `--storage-test` | Test-only mode: auto-sized temp-file storage speed test (write direct + read direct) with a storage score. |
-| `--storage-size SIZE` | Optional storage test size override: e.g. `2G`, `2048M` or `2048` (64-16384 MiB). Default is auto by storage type. |
+| `--storage-size SIZE` | Optional storage test size override: e.g. `2G`, `2048M` or `2048` (64-16384 MiB; `G` multiplies by 1024, so `2G` = 2048 MiB). Default is auto by storage type. |
+| `--no-prompt` | Never prompt interactively (skips the optional memtester Homebrew install prompt). |
 | `--ram-test` | Test-only mode: RAM stats, copy-bandwidth benchmark and pattern/copy integrity check with a RAM score. |
 | `--stress-test` | Test-only mode: all-core CPU stress test with early/late throughput comparison and CPU score. |
 | `--stress-seconds N` | CPU stress duration in seconds (5-600, default 30). |
@@ -104,8 +105,8 @@ Other useful checks to learn more about hardware condition: `mw --deep` (NVMe SM
 - The only writes are:
   1. the temporary test file in `$TMPDIR` (or `/tmp`), removed by a cleanup trap on exit or interrupt;
   2. report files you explicitly request with `--output`;
-  3. if you explicitly approve it at the interactive prompt, `brew install memtester` for an optional deeper RAM pattern test.
-- **No network requests** are made by macwild itself and no telemetry is sent. Apple warranty/coverage is *not* looked up online — verify the serial at [checkcoverage.apple.com](https://checkcoverage.apple.com/) yourself.
+  3. if you explicitly approve it at the interactive prompt (never when `--no-prompt`, under `sudo`, or non-interactive), `brew install memtester` for an optional deeper RAM pattern test.
+- **No network requests** are made by macwild itself and no telemetry is sent (Homebrew is only contacted if you explicitly approve the optional interactive memtester install prompt; use `--no-prompt` to guarantee no prompt). Apple warranty/coverage is *not* looked up online — verify the serial at [checkcoverage.apple.com](https://checkcoverage.apple.com/) yourself.
 - Camera unique IDs, audio device serials and raw EDID-like identifiers are not included. External audio device names are counted only, not listed.
 - `--redact` is intended for reports shared with buyers/sellers/clients. Review the output before sharing anyway; it is a strong masking pass, not a guarantee against every possible identifier in app names or file paths.
 
@@ -126,8 +127,8 @@ Other useful checks to learn more about hardware condition: `mw --deep` (NVMe SM
 
 ### Exit codes
 
-- `0` — no issues detected (warnings may still be present; see Summary).
-- `3` — at least one issue detected by macwild's checks.
+- `0` — no issues detected in audit mode (warnings may still be present; see Summary). Benchmark modes also exit `0`.
+- `3` — at least one issue detected by macwild's checks in audit mode.
 - `1` — invalid arguments, unsupported platform (non-macOS / Intel), or a fatal setup error.
 
 ## Privacy and `--redact`
@@ -142,7 +143,7 @@ With `--redact`, macwild masks:
 - UUIDs (including profile/VPN identifiers), IPv4 addresses (gateway, DNS, etc.), MAC addresses
 - camera/audio names containing the user's full name, share point names/paths
 
-Names are replaced with `[REDACTED]`, UUIDs with `[REDACTED-UUID]`, MACs with `[REDACTED-MAC]`, IPv4 with `[REDACTED-IP]`. This applies retroactively to every record before rendering the terminal output and all exported files.
+Names are replaced longest-first with `[REDACTED]` (so paths become `[REDACTED]/Public` rather than partial matches), generic factory names such as `MacBook Air`, `user` or `admin` are never masked, UUIDs with `[REDACTED-UUID]`, MACs with `[REDACTED-MAC]`, and IPv4/IPv6 addresses with `[REDACTED-IP]` (4-part version strings in version/model/firmware fields are left intact). This applies retroactively to every record before rendering the terminal output and all exported files.
 
 ## Optional extras
 

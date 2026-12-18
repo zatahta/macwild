@@ -17,12 +17,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh
 
       - name: Parse check
-        run: zsh -n macwild.zsh
-
-      - name: Enforce ASCII-only script
         run: |
-          if LC_ALL=C grep -nP '[^\x00-\x7F]' macwild.zsh; then
-            echo "Non-ASCII bytes found in macwild.zsh"
+          zsh -n macwild.zsh
+          zsh -n install.sh
+
+      - name: Enforce ASCII-only scripts
+        run: |
+          if LC_ALL=C grep -nP '[^\x00-\x7F]' macwild.zsh install.sh; then
+            echo "Non-ASCII bytes found in macwild.zsh or install.sh"
             exit 1
           fi
           echo "ASCII OK"
@@ -64,9 +66,26 @@ jobs:
           print("smoke report OK:", data["verdict"], len(data["sections"]), "sections")
           PY
 
+      - name: Run benchmark smoke test in CI (Apple Silicon)
+        if: steps.arch.outputs.arm64 == '1'
+        run: |
+          ./macwild.zsh --benchmark --storage-size 64 --stress-seconds 5 --no-prompt --no-color --output out-bench
+          python3 - <<'PY'
+          import glob, json
+          files = glob.glob("out-bench/*.json")
+          assert files, "no benchmark JSON report produced"
+          data = json.load(open(files[0]))
+          assert data["tool"] == "macwild"
+          assert data["redacted"] is False
+          assert len(data["sections"]) >= 3
+          print("benchmark report OK:", data["verdict"], len(data["sections"]), "sections")
+          PY
+
       - name: Upload reports
         if: steps.arch.outputs.arm64 == '1'
         uses: actions/upload-artifact@v4
         with:
           name: macwild-smoke-reports
-          path: out/
+          path: |
+            out/
+            out-bench/

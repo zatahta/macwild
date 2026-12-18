@@ -9,7 +9,7 @@
 
 emulate -L zsh
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 APP_NAME="macwild"
 
 # ---------------------------------------------------------------------------
@@ -17,6 +17,7 @@ APP_NAME="macwild"
 # ---------------------------------------------------------------------------
 REDACT=0
 DEEP=0
+NO_PROMPT=0
 BENCH=1
 BENCH_SIZE_MB=256
 BENCH_MODE=0
@@ -50,7 +51,7 @@ STORAGE_SCORE_CAP=50000
 RAM_SCORE_FLOOR=500
 RAM_SCORE_CAP=200000
 CPU_SCORE_FLOOR=50000000
-CPU_SCORE_CAP=75000000000
+CPU_SCORE_CAP=60000000000
 STORAGE_TYPE=""
 STORAGE_MODEL=""
 STORAGE_SERIAL=""
@@ -91,8 +92,17 @@ SUMMARY_ISSUES=0
 SUMMARY_WARNINGS=0
 SUMMARY_FINDINGS=()
 
-# Redaction terms (literal identifiers discovered at runtime)
+# Redaction terms (literal identifiers discovered at runtime) and generic
+# default names that must not be masked as if they were personal identifiers.
 typeset -a REDACT_TERMS
+typeset -a REDACT_GENERIC_TERMS
+REDACT_GENERIC_TERMS=(
+  user admin administrator root guest apple mac macbook macbook-air macbook-pro
+  device host local localhost home public default owner system unknown null
+  n/a na test temp temporary pc computer windows linux darwin
+  "macbook air" "macbook pro" imac "mac mini" "mac studio" "mac pro"
+  "windows user" "administrator user" ubuntu debian fedora
+)
 
 # ---------------------------------------------------------------------------
 # Basic helpers
@@ -121,14 +131,32 @@ sanitize_device_tag() {
 }
 
 add_term() {
-  local t="$1"
+  local t="$1" tl existing g
   t="$(trim "$t")"
   [[ ${#t} -ge 3 ]] || return 0
-  local existing
+  tl="${t:l}"
+  for g in "${REDACT_GENERIC_TERMS[@]}"; do
+    [[ "$tl" == "$g" ]] && return 0
+  done
   for existing in "${REDACT_TERMS[@]}"; do
     [[ "$existing" == "$t" ]] && return 0
   done
   REDACT_TERMS+=("$t")
+}
+
+sort_redaction_terms() {
+  local i j n t
+  n=${#REDACT_TERMS[@]}
+  (( n > 1 )) || return 0
+  for (( i = 2; i <= n; i++ )); do
+    t="${REDACT_TERMS[$i]}"
+    j=$(( i - 1 ))
+    while (( j >= 1 )) && (( ${#REDACT_TERMS[$j]} < ${#t} )); do
+      REDACT_TERMS[$(( j + 1 ))]="${REDACT_TERMS[$j]}"
+      (( j-- ))
+    done
+    REDACT_TERMS[$(( j + 1 ))]="$t"
+  done
 }
 
 # Extract "Key: value" from any indented text block (system_profiler,
@@ -242,11 +270,14 @@ Options:
   --redact            Mask serial numbers, UUIDs, hostname, user names, home
                       paths, IP/MAC addresses and other identifiers in all
                       output (terminal and files).
+  --no-prompt         Never prompt interactively (for example, skip the
+                      optional memtester Homebrew install prompt).
   -o, --output DIR    Write reports to DIR: .log, .json, .html and .csv.
   --no-benchmark      Skip the temporary-file drive speed test.
   --bench-size MB     Benchmark file size in MiB (16-2048, default 256).
   --storage-test      Run ONLY an auto-sized temp-file storage speed test.
   --storage-size SIZE Storage test size override (e.g. 2G, 2048M or 2048).
+                      G multiplies by 1024 (2G = 2048 MiB).
                       Default: auto by storage type (HDD 256M, eMMC 1G,
                       UFS 3G, NVMe 5G; other types probe speed and scale).
   --ram-test          Run ONLY the RAM check (bandwidth, patterns, pressure).
@@ -265,8 +296,10 @@ Examples:
   macwild --deep --no-benchmark --output ~/Desktop/mac-report
 
 Read-only by design: the only writes are a temporary benchmark file that is
-deleted on exit and optional report files you ask for with --output.
-No network requests are made. Apple Silicon Macs only.
+deleted on exit and optional report files you ask for with --output. If
+memtester is missing and you approve the interactive Homebrew prompt (never
+with --no-prompt, under sudo, or non-interactive), Homebrew may install it.
+macwild itself makes no network requests. Apple Silicon Macs only.
 EOF
 }
 
@@ -278,6 +311,9 @@ parse_args() {
         ;;
       --redact)
         REDACT=1
+        ;;
+      --no-prompt)
+        NO_PROMPT=1
         ;;
       -o|--output)
         shift
@@ -371,11 +407,14 @@ parse_args() {
   if [[ "$STORAGE_TEST_MB" == [Aa][Uu][Tt][Oo] ]]; then
     STORAGE_TEST_MB="auto"
   else
+    local _size_mult=1
     case "$STORAGE_TEST_MB" in
-      *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
+      *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}"; _size_mult=1024 ;;
       *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
     esac
     [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must be auto or look like 2G, 2048M or 2048 (MiB)"
+    (( ${#STORAGE_TEST_MB} <= 7 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+    (( STORAGE_TEST_MB = STORAGE_TEST_MB * _size_mult ))
     (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
   fi
 
@@ -429,7 +468,7 @@ cleanup() {
 }
 
 init_redaction_terms() {
-  local host short_host full_name comp_name
+  local host short_host full_name comp_name hw_model
   host="$(hostname 2>/dev/null)"
   short_host="${host%.local}"
   add_term "$host"
@@ -442,12 +481,17 @@ init_redaction_terms() {
   full_name="$(id -F "$RUN_USER" 2>/dev/null)"
   add_term "$full_name"
   comp_name="$(kv_get "$SP_SOFTWARE" "Computer Name")"
-  add_term "$comp_name"
-  # Diagnostic report filenames often use computer name with spaces removed
-  add_term "${comp_name// /}"
-  add_term "${comp_name// /-}"
-  add_term "${comp_name// /_}"
-  add_term "${comp_name//[^A-Za-z0-9-]/}"
+  hw_model="$(kv_get "$SP_HW" "Model Name")"
+  # Default/factory computer names (for example "MacBook Air") are not
+  # personal identifiers and must not overwrite hardware model labels.
+  if [[ -n "$comp_name" && "${comp_name:l}" != "${hw_model:l}" ]]; then
+    add_term "$comp_name"
+    # Diagnostic report filenames often use computer name with spaces removed
+    add_term "${comp_name// /}"
+    add_term "${comp_name// /-}"
+    add_term "${comp_name// /_}"
+    add_term "${comp_name//[^A-Za-z0-9-]/}"
+  fi
 }
 
 collect_profiler_data() {
@@ -471,7 +515,6 @@ collect_profiler_data() {
   add_term "$(kv_get "$SP_HW" "Provisioning UDID")"
   add_term "$(kv_get "$SP_NVME" "Serial Number")"
   add_term "$(kv_get "$SP_POWER" "Serial Number")"
-  add_term "$(kv_get "$SP_NVME" "Model Number")"
 }
 
 # ---------------------------------------------------------------------------
@@ -585,7 +628,8 @@ collect_battery() {
   local ac_connected ac_charging wattage
   ac_connected="$(kv_get "$SP_POWER" "Connected")"
   ac_charging="$(kv_get "$SP_POWER" "Charging")"
-  wattage="$(kv_get "$SP_POWER" "Wattage")"
+  wattage="$(kv_get "$SP_POWER" "Wattage (W)")"
+  [[ -n "$wattage" ]] || wattage="$(kv_get "$SP_POWER" "Wattage")"
   row "AC Charger Connected" "$ac_connected"
   row "AC Charger Charging" "$ac_charging"
   if [[ -n "$wattage" ]]; then
@@ -642,10 +686,7 @@ collect_storage() {
   [[ -n "$bsd_name" ]] || bsd_name="disk0"
   add_term "$ssd_serial"
 
-  row "SSD Model" "$ssd_model"
   row "SSD Capacity" "$ssd_cap"
-  row "SSD Firmware" "$ssd_fw"
-  row "SSD Serial" "$ssd_serial"
   row "TRIM Support" "$trim"
   row "NVMe SMART (profiler)" "$(kv_get "$SP_NVME" "S.M.A.R.T. status")"
 
@@ -1075,7 +1116,26 @@ collect_stability() {
   row "Recent Shutdown Causes" "${shutdowns:-None recorded}"
 
   local therm
-  therm="$(pmset -g therm 2>/dev/null | grep -iE 'warning|CPU_Speed_Limit|Note:' | head -3 | sed -E 's/[[:space:]]+/ /g' | join_lines)"
+  therm="$(pmset -g therm 2>/dev/null | awk '
+    /CPU_Speed_Limit[[:space:]]*=/ {
+      line = $0
+      if (match(line, /= *[0-9]+/)) {
+        val = substr(line, RSTART + 1, RLENGTH - 1) + 0
+        sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+        gsub(/[[:space:]]+/, " ", line)
+        if (val < 100) print line " (throttled)"
+      }
+      next
+    }
+    /[Ww]arning/ {
+      if ($0 !~ /No [A-Za-z ]*warning level has been recorded/) {
+        line = $0
+        sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+        gsub(/[[:space:]]+/, " ", line)
+        print line
+      }
+    }
+  ' | head -3 | join_lines)"
   row "Thermal Warnings" "${therm:-None recorded}"
 
   if (( EUID == 0 )) && have powermetrics; then
@@ -1208,13 +1268,18 @@ collect_hardware() {
   # Cameras (model IDs only; unique IDs intentionally not reported)
   local cams_raw cams_summary m
   cams_raw="$(printf '%s\n' "$SP_CAMERA" | awk '
+    function emit() {
+      if (cur == "") return
+      if (cur_model != "") print cur_model
+      else print "Unknown camera model"
+    }
     /^    [^ ].*:$/ {
       line = $0
       sub(/^ +/, "", line)
       sub(/:$/, "", line)
       if (line == "Camera") next
-      if (cur != "") print cur
-      cur = line
+      emit()
+      cur = line; cur_model = ""
       next
     }
     /^[ ]+Model ID: / {
@@ -1222,7 +1287,7 @@ collect_hardware() {
       sub(/^ +Model ID: /, "", line)
       if (line != "") cur_model = line
     }
-    END { if (cur != "") print cur }
+    END { emit() }
   ')"
   cams_summary=""
   while IFS= read -r m; do
@@ -1455,12 +1520,12 @@ static void *cpu_worker(void *p) {
     return NULL;
 }
 
-static double cpu_phase(double seconds, int threads, long long *out_total) {
+static double cpu_phase(double seconds, int threads, long long *out_total, double *out_elapsed) {
     if (threads < 1) threads = 1;
     if (threads > 256) threads = 256;
     pthread_t *tids = (pthread_t *)calloc((size_t)threads, sizeof(pthread_t));
     CpuArg *args = (CpuArg *)calloc((size_t)threads, sizeof(CpuArg));
-    if (!tids || !args) { free(tids); free(args); *out_total = 0; return 0; }
+    if (!tids || !args) { free(tids); free(args); *out_total = 0; *out_elapsed = 0; return 0; }
     for (int i = 0; i < threads; i++) {
         args[i].seconds = seconds;
         args[i].seed = 0x9e3779b97f4a7c15ULL * (unsigned long long)(i + 1);
@@ -1475,6 +1540,7 @@ static double cpu_phase(double seconds, int threads, long long *out_total) {
     *out_total = total;
     double dt = t1 - t0;
     if (dt <= 0) dt = 0.000001;
+    *out_elapsed = dt;
     free(tids);
     free(args);
     return (double)total / dt;
@@ -1533,9 +1599,11 @@ static int run_cpu(int argc, char **argv) {
     if (half1 < 1) half1 = 1;
     if (half2 < 1) half2 = 1;
     long long ops1 = 0, ops2 = 0;
-    double rate1 = cpu_phase((double)half1, threads, &ops1);
-    double rate2 = cpu_phase((double)half2, threads, &ops2);
-    double actual = (double)(half1 + half2);
+    double e1 = 0, e2 = 0;
+    double rate1 = cpu_phase((double)half1, threads, &ops1, &e1);
+    double rate2 = cpu_phase((double)half2, threads, &ops2, &e2);
+    double actual = e1 + e2;
+    if (actual <= 0) actual = 0.000001;
     double rate_total = (double)(ops1 + ops2) / actual;
     double throttle = rate1 > 0 ? (rate2 / rate1 * 100.0) : 0.0;
     printf("cpu_threads=%d\n", threads);
@@ -1648,6 +1716,7 @@ run_storage_test() {
   if [[ -n "$STORAGE_VENDOR" ]]; then
     row "Drive Vendor" "$STORAGE_VENDOR"
   fi
+  row "Drive Firmware" "${STORAGE_FIRMWARE:-N/A}"
   row "Test Size" "${size_mb} MiB ($(awk -v m="$size_mb" 'BEGIN { printf "%.1f", m/1024 }') GiB)"
   row "Size Rule" "${STORAGE_SIZE_RULE:-auto}"
   if [[ -n "$STORAGE_SIZE_PROBE" ]]; then
@@ -1741,6 +1810,12 @@ run_memtester_optional() {
   local bin=""
   if have memtester; then
     bin="memtester"
+  elif (( EUID == 0 )); then
+    note "memtester not installed; skipping optional deep RAM pattern test (not installing Homebrew packages as root)."
+    return 1
+  elif (( NO_PROMPT )); then
+    note "memtester not installed; skipping optional deep RAM pattern test (--no-prompt)."
+    return 1
   elif [[ -t 0 && -t 1 ]] && have brew; then
     print -n -r -- "memtester not found. Install via Homebrew for a deeper RAM pattern test? [y/N] "
     local ans
@@ -2091,25 +2166,38 @@ build_summary() {
 # Redaction
 # ---------------------------------------------------------------------------
 redact_line() {
-  local s="$1" t
+  local s="$1" allow_ip="${2:-1}" t
+  # Longest-first replacement prevents /Users/<name> from becoming
+  # /Users/[REDACTED] when the bare username is also a redaction term.
   for t in "${REDACT_TERMS[@]}"; do
     [[ -n "$t" ]] || continue
     s="${s//"$t"/[REDACTED]}"
   done
-  # Regex pass: UUIDs, MAC addresses, IPv4 addresses
-  s="$(printf '%s' "$s" | perl -0777 -pe '
+  # Regex pass: UUIDs, MAC addresses, IPv4 (valid octets only), IPv6.
+  # Version-like fields skip IPv4 so strings such as 4.31.1.12 stay intact.
+  s="$(printf '%s' "$s" | ALLOW_IP="$allow_ip" perl -0777 -pe '
     s/\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b/[REDACTED-UUID]/g;
     s/\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/[REDACTED-MAC]/g;
-    s/\b(?:\d{1,3}\.){3}\d{1,3}\b/[REDACTED-IP]/g;
+    if (($ENV{ALLOW_IP}//"1") eq "1") {
+      s/(?<![0-9A-Za-z._-])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9A-Za-z._-])/[REDACTED-IP]/g;
+    }
+    s/(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))(?![0-9A-Fa-f:])/[REDACTED-IP]/g;
   ' 2>/dev/null)"
   print -r -- "$s"
 }
 
 apply_redaction() {
   (( REDACT )) || return 0
-  local i
+  sort_redaction_terms
+  local i label allow_ip
   for (( i = 1; i <= ${#REC_VALUE[@]}; i++ )); do
-    REC_VALUE[$i]="$(redact_line "${REC_VALUE[$i]}")"
+    label="${REC_LABEL[$i]:-}"
+    allow_ip=1
+    case "$label" in
+      *Version*|*version*|*Firmware*|*firmware*|*Revision*|*Build*|*build*|*Kernel*|*Driver*|*Model*|*Bundle*|*Hardware*|*Serial*|*OS*)
+        allow_ip=0 ;;
+    esac
+    REC_VALUE[$i]="$(redact_line "${REC_VALUE[$i]}" "$allow_ip")"
   done
 }
 
