@@ -2,6 +2,23 @@
 
 All notable changes to macwild are documented here.
 
+## [1.2.1] - 2026-12-19
+
+### Fixed
+- `powermetrics` now uses the supported `thermal` sampler on Apple Silicon (instead of invalid `smc`) and reports thermal pressure / available sensor readings.
+- `SPUSBHostDataType` fallback on macOS 27 (where `SPUSBDataType` is removed) and updated USB device parsing.
+- Storage size probe temp path is created with `mktemp` and propagated to cleanup correctly; probe/free-space guard runs before probing; probe writes verify byte size.
+- Benchmarks verify `dd` exit status and complete file size before reporting speeds; partial/failing writes show failure instead of bogus speeds.
+- Benchmark-mode `--redact` now collects profiler data first so Computer Name is masked; share point names and `$RUN_HOME` are registered for redaction; `::ffff:` IPv4-mapped addresses are masked; `--redact` skips both IPv4/IPv6 in version/model fields, uses word-bounded term replacement, and preserves generic/reserved names.
+- Embedded CPU benchmark helper removes the `g_sink` data race and checks `pthread_create` results before joining.
+- `csrutil` status preserves custom-configuration details and the SIP finding requires fully enabled; `SMART` media-error/percentage-used values are normalized before integer checks (commas/spaces); XProtect version reads `XProtect.bundle` (signature DB) and reports Remediator separately.
+- SSH listener check adds a launchctl fallback when non-root `lsof` cannot see root-owned listeners; `dscl` home path preserves spaces; DiagnosticReports includes `Retired/`.
+- AC charger connected/charging/wattage values are parsed from the AC Charger block; brew memtester failures show the error line instead of silent skip.
+- CSV exports neutralize spreadsheet formula prefixes; `.github` offline check strips comments properly.
+
+### Security / installers
+- `install.sh` requires HTTPS, downloads via `mktemp` paths, verifies `SHA256SUMS`, cleans temp files via trap, and resolves relative `XDG_DATA_HOME` safely.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

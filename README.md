@@ -26,11 +26,11 @@ Whether you are buying a second-hand MacBook Air, reselling a refurbished MacBoo
 - No Homebrew packages required. Uses macOS built-ins: `system_profiler`, `ioreg`, `pmset`, `diskutil`, `sysctl`, `csrutil`, `fdesetup`, `spctl`, `profiles`, `lsof`, `defaults`, and more.
 - Optional:
   - `smartctl` (from `smartmontools`) for deeper NVMe SMART details. Without it macwild falls back to `diskutil`/system profiler SMART status and notes what is unavailable.
-  - `sudo` for `bputil` Secure Boot details and `powermetrics` live SoC die temperatures/fan speed. Everything else works without root.
+  - `sudo` for `bputil` Secure Boot details and `powermetrics` thermal pressure/sensor readings when exposed by the Mac. Everything else works without root.
 
 ## Quick start
 
-Fresh Mac with no repo downloaded — one-line install (downloads `macwild.zsh` and adds the `mw` command to PATH):
+Fresh Mac with no repo downloaded — one-line install (downloads `macwild.zsh` over HTTPS, verifies it against `SHA256SUMS`, and adds the `mw` command to PATH):
 
 ```zsh
 curl -fsSL https://raw.githubusercontent.com/zatahta/macwild/main/install.sh | zsh
@@ -54,7 +54,7 @@ mw --benchmark             # storage + RAM + CPU tests + overall device score
 Or run directly without installing: `git clone https://github.com/zatahta/macwild.git && cd macwild && ./macwild.zsh` (same options).
 See **Options** below for `--no-benchmark`, `--bench-size`, colors and optional `sudo` extras.
 
-**Dependencies:** macwild needs no external runtime files — it uses built-in macOS tools and embeds its C benchmark helper source (compiled on demand with the system `clang` when Xcode Command Line Tools are present). Optional tools: `smartctl` / `memtester` (installed via Homebrew only with your permission when interactive; skipped in non-interactive runs, under `sudo`, or with `--no-prompt`) and `sudo` for `bputil`/`powermetrics` extras.
+**Dependencies:** macwild needs no external runtime files — it uses built-in macOS tools and embeds its C benchmark helper source (compiled on demand with the system `clang` when Xcode Command Line Tools are present). Optional tools: `smartctl` / `memtester` (installed via Homebrew only with your permission when interactive; skipped in non-interactive runs, under `sudo`, or with `--no-prompt`) and `sudo` for `bputil`/`powermetrics` extras. Remote `install.sh` requires HTTPS and verifies `macwild.zsh` against `SHA256SUMS` before installing; its temporary files are cleaned by trap.
 
 ## Options
 
@@ -97,7 +97,7 @@ Benchmark flags run **only** the requested tests (not the full audit), write a t
 
 Storage output lists drive type, model, serial, NAND maker (when exposed; usually `N/A` on macOS for Apple SSDs), controller, vendor and firmware. On Apple Silicon the internal Apple SSD reports as NVMe with the `Apple SSD Controller`.
 
-Other useful checks to learn more about hardware condition: `mw --deep` (NVMe SMART wear/temp/unsafe shutdowns, battery health, panics, security), `sudo mw --deep --no-benchmark` (SoC die temps/fans via powermetrics), and `memtester` for a deeper RAM pattern test (the script offers to install it via Homebrew with your permission when interactive; otherwise it skips only that optional section).
+Other useful checks to learn more about hardware condition: `mw --deep` (NVMe SMART wear/temp/unsafe shutdowns, battery health, panics, security), `sudo mw --deep --no-benchmark` (thermal pressure/sensor readings via the Apple Silicon `thermal` sampler), and `memtester` for a deeper RAM pattern test (the script offers to install it via Homebrew with your permission when interactive; otherwise it skips only that optional section).
 
 ## Read-only by design
 
@@ -120,7 +120,7 @@ Other useful checks to learn more about hardware condition: `mw --deep` (NVMe SM
 | Drive Benchmark | Direct-I/O (`oflag=direct` / `iflag=direct`) write and read speed on a temporary file, size configurable. |
 | Ownership & Locks | Activation Lock, Find My Mac, DEP, MDM, configuration profiles, resale/coverage reminders. |
 | Security | SIP, Authenticated Root, FileVault, Gatekeeper, firewall + stealth mode, Secure Boot/bputil (root), XProtect version, SSH listener, screen lock, automatic updates. |
-| Stability & Logs | Uptime/load, swap, memory free, kernel panics (30d) + latest, diagnostic reports (30d), sleep/wake failures, shutdown causes, thermal warnings, optional powermetrics temps/fan as root. |
+| Stability & Logs | Uptime/load, swap, memory free, kernel panics (30d) + latest, diagnostic reports (30d, including Retired), sleep/wake failures, shutdown causes, thermal warnings, optional powermetrics thermal pressure/sensor readings as root. |
 | Display & Hardware | Displays, Wi-Fi, Bluetooth, built-in/external audio, cameras (model IDs only), Thunderbolt/USB4 buses, USB devices. |
 | Deep Check | Only with `--deep`. Apps, launch agents/daemons, system extensions, third-party kexts, listening TCP ports, route/DNS, shares, printers, VPN services, top processes. |
 | Summary | Overall verdict (`LOOKS HEALTHY` / `REVIEW` / `ATTENTION NEEDED`), issues, warnings, findings and key metrics. |
@@ -149,7 +149,7 @@ Names are replaced longest-first with `[REDACTED]` (so paths become `[REDACTED]/
 
 ```zsh
 brew install smartmontools   # enables deeper NVMe SMART metrics (temperature, % used, TB written, hours)
-sudo ./macwild.zsh --deep --no-benchmark   # adds bputil security mode preview and powermetrics die temps/fan
+sudo ./macwild.zsh --deep --no-benchmark   # adds bputil security mode preview and powermetrics thermal pressure/readings
 ```
 
 ## Tested on

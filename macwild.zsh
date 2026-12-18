@@ -3,13 +3,13 @@
 # built to check new, used and refurbished Apple Silicon MacBooks.
 #
 # Pure zsh, no dependencies required. Optional: smartctl (smartmontools)
-# for deeper NVMe SMART data, and sudo/powermetrics for live SoC temperatures.
+# for deeper NVMe SMART data, and sudo/powermetrics for thermal readings.
 #
 # License: MIT
 
 emulate -L zsh
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 APP_NAME="macwild"
 
 # ---------------------------------------------------------------------------
@@ -102,6 +102,10 @@ REDACT_GENERIC_TERMS=(
   n/a na test temp temporary pc computer windows linux darwin
   "macbook air" "macbook pro" imac "mac mini" "mac studio" "mac pro"
   "windows user" "administrator user" ubuntu debian fedora
+  warning critical info ok data summary verdict finding findings metadata
+  error errors benchmark storage stage stage1 stage2 stage3 stage4 extra all
+  true false none enabled disabled yes no pass fail passed failed health status
+  detail details json html csv log
 )
 
 # ---------------------------------------------------------------------------
@@ -447,12 +451,14 @@ preflight() {
   if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
     RUN_USER="${SUDO_USER}"
     local h
-    h="$(dscl . -read "/Users/${RUN_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-    [[ -d "$h" ]] && RUN_HOME="$h"
+    h="$(dscl . -read "/Users/${RUN_USER}" NFSHomeDirectory 2>/dev/null | sed -nE 's/^NFSHomeDirectory: //p' | head -1)"
+    [[ -n "$h" && -d "$h" ]] && RUN_HOME="$h"
   fi
   TARGET_UID="$(id -u "$RUN_USER" 2>/dev/null || true)"
 
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT
+  trap 'cleanup; exit 130' INT
+  trap 'cleanup; exit 143' TERM
 }
 
 cleanup() {
@@ -478,6 +484,7 @@ init_redaction_terms() {
   add_term "$USER"
   add_term "/Users/${RUN_USER}"
   add_term "${HOME}"
+  add_term "${RUN_HOME}"
   full_name="$(id -F "$RUN_USER" 2>/dev/null)"
   add_term "$full_name"
   comp_name="$(kv_get "$SP_SOFTWARE" "Computer Name")"
@@ -506,6 +513,9 @@ collect_profiler_data() {
   SP_CAMERA="$(system_profiler SPCameraDataType 2>/dev/null)"
   SP_TB="$(system_profiler SPThunderboltDataType 2>/dev/null)"
   SP_USB="$(system_profiler SPUSBDataType 2>/dev/null)"
+  if [[ -z "$SP_USB" ]]; then
+    SP_USB="$(system_profiler SPUSBHostDataType 2>/dev/null)"
+  fi
   SP_BT="$(system_profiler SPBluetoothDataType 2>/dev/null)"
 
   # Add identifiers from these blocks to the redaction term list now so
@@ -625,11 +635,16 @@ collect_battery() {
   row "Battery Serial" "$batt_serial"
   row "Battery Installed" "$(printf '%s\n' "$ioreg_bat" | sed -nE 's/.*"BatteryInstalled" = ([A-Za-z]+).*/\1/p' | head -1)"
 
-  local ac_connected ac_charging wattage
-  ac_connected="$(kv_get "$SP_POWER" "Connected")"
-  ac_charging="$(kv_get "$SP_POWER" "Charging")"
-  wattage="$(kv_get "$SP_POWER" "Wattage (W)")"
-  [[ -n "$wattage" ]] || wattage="$(kv_get "$SP_POWER" "Wattage")"
+  local ac_block ac_connected ac_charging wattage
+  ac_block="$(printf '%s\n' "$SP_POWER" | awk '
+    /^[[:space:]]*AC Charger Information:/ { inblk=1; next }
+    inblk && /^[^[:space:]]/ { inblk=0 }
+    inblk { print }
+  ')"
+  ac_connected="$(kv_get "$ac_block" "Connected")"
+  ac_charging="$(kv_get "$ac_block" "Charging")"
+  wattage="$(kv_get "$ac_block" "Wattage (W)")"
+  [[ -n "$wattage" ]] || wattage="$(kv_get "$ac_block" "Wattage")"
   row "AC Charger Connected" "$ac_connected"
   row "AC Charger Charging" "$ac_charging"
   if [[ -n "$wattage" ]]; then
@@ -706,6 +721,7 @@ collect_storage() {
   SMART_USED_NUM=""
   SMART_TEMP=""
   SMART_MEDIA_ERRORS=""
+  SMART_MEDIA_ERRORS_NUM=""
   SMART_SPARE=""
 
   if have smartctl; then
@@ -718,6 +734,8 @@ collect_storage() {
       SMART_SPARE="$(kv_get "$smart_out" "Available Spare")"
       SMART_USED="$(kv_get "$smart_out" "Percentage Used")"
       SMART_USED_NUM="${SMART_USED%%\%*}"
+      SMART_USED_NUM="${SMART_USED_NUM//[[:space:],]/}"
+      SMART_USED_NUM="${SMART_USED_NUM%%\%*}"
       row "NVMe Temperature" "$SMART_TEMP"
       row "NVMe Available Spare" "$SMART_SPARE"
       row "NVMe Percentage Used" "$SMART_USED"
@@ -727,6 +745,7 @@ collect_storage() {
       row "NVMe Power Cycles" "$(kv_get "$smart_out" "Power Cycles")"
       row "NVMe Unsafe Shutdowns" "$(kv_get "$smart_out" "Unsafe Shutdowns")"
       SMART_MEDIA_ERRORS="$(kv_get "$smart_out" "Media and Data Integrity Errors")"
+      SMART_MEDIA_ERRORS_NUM="${SMART_MEDIA_ERRORS//[[:space:],]/}"
       row "NVMe Media Errors" "$SMART_MEDIA_ERRORS"
       row "NVMe Error Log Entries" "$(kv_get "$smart_out" "Error Information Log Entries")"
       row "NVMe Critical Warning" "$(kv_get "$smart_out" "Critical Warning")"
@@ -872,23 +891,29 @@ collect_benchmark() {
     return
   fi
 
-  BENCH_TMP="${dir}/${APP_NAME}-bench-$$-${RANDOM}.tmp"
+  BENCH_TMP="$(mktemp "${dir}/${APP_NAME}-bench.XXXXXX" 2>/dev/null)" || {
+    note "Benchmark skipped: could not create a temporary file in ${dir}."
+    BENCH_READ_MBS=""
+    BENCH_WRITE_MBS=""
+    return
+  }
   row "Test Size" "${BENCH_SIZE_MB} MiB"
+  local expected_bytes=$(( BENCH_SIZE_MB * 1048576 ))
 
-  local out wline wsecs wmbs rd_ms rline rsecs rmbs
+  local out wline wsecs wmbs rd_ms rline rsecs rmbs rc=0
   local write_direct=1 read_direct=1
 
   # Write test: direct I/O + fsync
-  out="$(LC_ALL=C dd if=/dev/zero of="$BENCH_TMP" bs=1m count="$BENCH_SIZE_MB" oflag=direct conv=fsync 2>&1)"
+  out="$(LC_ALL=C dd if=/dev/zero of="$BENCH_TMP" bs=1m count="$BENCH_SIZE_MB" oflag=direct conv=fsync 2>&1)"; rc=$?
   wline="$(_dd_line "$out")"
-  if [[ -z "$wline" ]]; then
+  if (( rc != 0 )) || [[ -z "$wline" ]] || [[ "$(stat -f '%z' "$BENCH_TMP" 2>/dev/null)" != "$expected_bytes" ]]; then
     write_direct=0
-    out="$(LC_ALL=C dd if=/dev/zero of="$BENCH_TMP" bs=1m count="$BENCH_SIZE_MB" conv=fsync 2>&1)"
+    out="$(LC_ALL=C dd if=/dev/zero of="$BENCH_TMP" bs=1m count="$BENCH_SIZE_MB" conv=fsync 2>&1)"; rc=$?
     wline="$(_dd_line "$out")"
   fi
   wsecs="$(_dd_secs "$wline")"
   wmbs=""
-  if [[ -n "$wline" ]]; then
+  if (( rc == 0 )) && [[ -n "$wline" ]] && [[ "$(stat -f '%z' "$BENCH_TMP" 2>/dev/null)" == "$expected_bytes" ]]; then
     wmbs="$(_dd_mbs "$wline")"
     row "Write Speed" "${wmbs} MB/s (${wsecs} sec, $((BENCH_SIZE_MB * 1048576 / 1000000)) MB)"
   else
@@ -898,16 +923,17 @@ collect_benchmark() {
   sync 2>/dev/null
 
   # Read test: direct I/O (bypasses page cache)
-  out="$(LC_ALL=C dd if="$BENCH_TMP" of=/dev/null bs=1m count="$BENCH_SIZE_MB" iflag=direct 2>&1)"
+  rc=0
+  out="$(LC_ALL=C dd if="$BENCH_TMP" of=/dev/null bs=1m count="$BENCH_SIZE_MB" iflag=direct 2>&1)"; rc=$?
   rline="$(_dd_line "$out")"
-  if [[ -z "$rline" ]]; then
+  if (( rc != 0 )) || [[ -z "$rline" ]]; then
     read_direct=0
-    out="$(LC_ALL=C dd if="$BENCH_TMP" of=/dev/null bs=1m count="$BENCH_SIZE_MB" 2>&1)"
+    out="$(LC_ALL=C dd if="$BENCH_TMP" of=/dev/null bs=1m count="$BENCH_SIZE_MB" 2>&1)"; rc=$?
     rline="$(_dd_line "$out")"
   fi
   rsecs="$(_dd_secs "$rline")"
   rmbs=""
-  if [[ -n "$rline" ]]; then
+  if (( rc == 0 )) && [[ -n "$rline" ]]; then
     rmbs="$(_dd_mbs "$rline")"
     row "Read Speed" "${rmbs} MB/s (${rsecs} sec)"
   else
@@ -980,8 +1006,8 @@ collect_security() {
 
   local sip_raw sip authenticated_root fv_raw fv gk_raw gk
   sip_raw="$(csrutil status 2>/dev/null)"
-  sip="$(printf '%s' "$sip_raw" | sed -nE 's/^System Integrity Protection status: ([A-Za-z]+).*/\1/p')"
-  [[ -n "$sip" ]] || sip="$sip_raw"
+  sip="$(printf '%s\n' "$sip_raw" | sed -nE 's/^System Integrity Protection status: //p' | head -1 | sed -E 's/\.$//')"
+  [[ -n "$sip" ]] || sip="${sip_raw:-Unknown}"
   authenticated_root="$(csrutil authenticated-root status 2>/dev/null | sed -nE 's/^Authenticated Root status: ([A-Za-z]+).*/\1/p')"
 
   fv_raw="$(fdesetup status 2>/dev/null)"
@@ -1028,17 +1054,26 @@ collect_security() {
     row "Secure Boot / Security Mode" "N/A (run with sudo for bputil details)"
   fi
 
-  local xp_path xp_ver
-  xp_path="/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist"
+  local xp_path xp_ver xp_app xp_remediator
+  xp_path="/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"
+  xp_app="/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist"
   if [[ -f "$xp_path" ]] && have plutil; then
     xp_ver="$(plutil -extract CFBundleShortVersionString raw "$xp_path" 2>/dev/null)"
+  elif [[ -f "$xp_app" ]] && have plutil; then
+    xp_ver="$(plutil -extract CFBundleShortVersionString raw "$xp_app" 2>/dev/null)"
   fi
   row "XProtect Version" "${xp_ver:-Unknown}"
+  if [[ -f "$xp_app" ]] && have plutil; then
+    xp_remediator="$(plutil -extract CFBundleShortVersionString raw "$xp_app" 2>/dev/null)"
+    [[ -n "$xp_remediator" ]] && row "XProtect Remediator Version" "$xp_remediator"
+  fi
 
   local ssh_listen
   ssh_listen="$(lsof -nP -iTCP:22 -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $1}' | sort -u | join_lines)"
   if [[ -n "$ssh_listen" ]]; then
     row "Remote Login (SSH)" "Listening on port 22 (${ssh_listen})"
+  elif launchctl print system/com.openssh.sshd >/dev/null 2>&1; then
+    row "Remote Login (SSH)" "Listening on port 22 (launchd-managed sshd)"
   else
     row "Remote Login (SSH)" "Not listening on port 22"
   fi
@@ -1088,8 +1123,9 @@ collect_stability() {
   memfree="$(memory_pressure -Q 2>/dev/null | sed -nE 's/^System-wide memory free percentage: //p')"
   row "Memory Free" "$memfree"
 
-  local panic_files panic_count latest_panic
-  panic_files="$(find "$RUN_HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -maxdepth 1 -type f \( -name '*.panic' -o -name 'panic-full*' -o -name '*.panic.ips' -o -name '*Kernel*panic*' \) -mtime -30 2>/dev/null)"
+  local diag_dirs panic_files panic_count latest_panic
+  diag_dirs=("$RUN_HOME/Library/Logs/DiagnosticReports" "$RUN_HOME/Library/Logs/DiagnosticReports/Retired" "/Library/Logs/DiagnosticReports" "/Library/Logs/DiagnosticReports/Retired")
+  panic_files="$(find "${diag_dirs[@]}" -maxdepth 1 -type f \( -name '*.panic' -o -name 'panic-full*' -o -name '*.panic.ips' -o -name '*Kernel*panic*' \) -mtime -30 2>/dev/null)"
   panic_count=0
   [[ -n "$panic_files" ]] && panic_count="$(printf '%s\n' "$panic_files" | count_lines)"
   latest_panic="None in last 30 days"
@@ -1101,7 +1137,7 @@ collect_stability() {
   fi
 
   local crash_count
-  crash_count="$(find "$RUN_HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -maxdepth 1 -type f \( -name '*.ips' -o -name '*.diag' \) -mtime -30 2>/dev/null | count_lines)"
+  crash_count="$(find "${diag_dirs[@]}" -maxdepth 1 -type f \( -name '*.ips' -o -name '*.diag' \) -mtime -30 2>/dev/null | count_lines)"
 
   row "Kernel Panics (30d)" "$panic_count"
   row "Latest Kernel Panic" "$latest_panic"
@@ -1139,16 +1175,21 @@ collect_stability() {
   row "Thermal Warnings" "${therm:-None recorded}"
 
   if (( EUID == 0 )) && have powermetrics; then
-    local pm_out cpu_t gpu_t fan
-    pm_out="$(powermetrics --samplers smc -n 1 -i 200 2>/dev/null)"
+    local pm_out cpu_t gpu_t fan thermal_pressure
+    pm_out="$(powermetrics --samplers thermal -n 1 -i 200 2>/dev/null)"
     cpu_t="$(printf '%s\n' "$pm_out" | sed -nE 's/^CPU die temperature: (.*)$/\1/p' | head -1)"
     gpu_t="$(printf '%s\n' "$pm_out" | sed -nE 's/^GPU die temperature: (.*)$/\1/p' | head -1)"
     fan="$(printf '%s\n' "$pm_out" | sed -nE 's/^Fan: (.*)$/\1/p' | head -1)"
+    thermal_pressure="$(printf '%s\n' "$pm_out" | sed -nE 's/^Current pressure level: (.*)$/\1/p' | head -1)"
+    [[ -n "$thermal_pressure" ]] && row "Thermal Pressure" "$thermal_pressure"
     [[ -n "$cpu_t" ]] && row "CPU Die Temperature" "$cpu_t"
     [[ -n "$gpu_t" ]] && row "GPU Die Temperature" "$gpu_t"
     [[ -n "$fan" ]] && row "Fan Speed" "$fan"
+    if [[ -z "$thermal_pressure$cpu_t$gpu_t$fan" ]]; then
+      note "powermetrics returned no thermal readings on this Mac."
+    fi
   else
-    note "For live SoC die temperatures and fan speed, run: sudo mw --no-benchmark"
+    note "For live thermal pressure/sensor readings, run: sudo mw --no-benchmark"
   fi
 
   PANIC_COUNT_30D="$panic_count"
@@ -1303,7 +1344,15 @@ collect_hardware() {
   tb_devices="$(printf '%s\n' "$SP_TB" | sed -nE 's/^ *Device Name: //p' | grep -vx "$(kv_get "$SP_HW" "Model Name")" | sort -u | join_lines)"
   row "Thunderbolt/USB4 Buses" "${tb_summary} bus(es); devices: ${tb_devices:-none}"
   local usb_raw usb_names
-  usb_raw="$(printf '%s\n' "$SP_USB" | sed -nE 's/^        ([^ ].*[^:]):$/\1/p' | grep -vE '^(USB|USB 3|USB 2|Bus)' | sort -u | join_lines)"
+  usb_raw="$(printf '%s\n' "$SP_USB" | awk '
+    /^[[:space:]]*[^:]+:[[:space:]]*$/ {
+      line = $0
+      match(line, /^ */); indent = RLENGTH
+      sub(/^[[:space:]]+/, "", line)
+      sub(/:[[:space:]]*$/, "", line)
+      if (indent >= 6 && line != "USB" && line != "Devices" && line !~ /^(USB [0-9.]+ )?Bus$/ && line !~ /^USB [0-9.]+$/) print line
+    }
+  ' | sort -u | join_lines)"
   row "USB Devices" "${usb_raw:-None detected}"
 }
 
@@ -1393,7 +1442,11 @@ collect_deep() {
 
   # Share points
   if have sharing; then
-    local shares
+    local shares share_names sname
+    share_names="$(sharing -l 2>/dev/null | awk '/^name:/ { line=$0; sub(/^name:[ \t]*/, "", line); print line }')"
+    while IFS= read -r sname; do
+      [[ -n "$sname" ]] && add_term "$sname"
+    done <<< "$share_names"
     shares="$(sharing -l 2>/dev/null | awk '
       /^name:/ { line=$0; sub(/^name:[ \t]*/, "", line); name=line }
       /^path:/ { line=$0; sub(/^path:[ \t]*/, "", line); path=line; if (name != "") print name " (" path ")"; name=""; path="" }
@@ -1497,9 +1550,10 @@ typedef struct {
     double seconds;
     unsigned long long seed;
     long long ops;
+    unsigned long long sink;
 } CpuArg;
 
-static volatile unsigned long long g_sink = 0;
+static unsigned long long g_sink = 0;
 
 static void *cpu_worker(void *p) {
     CpuArg *a = (CpuArg *)p;
@@ -1515,7 +1569,7 @@ static void *cpu_worker(void *p) {
             ops++;
         }
     }
-    g_sink ^= x;
+    a->sink = x;
     a->ops = ops;
     return NULL;
 }
@@ -1525,24 +1579,42 @@ static double cpu_phase(double seconds, int threads, long long *out_total, doubl
     if (threads > 256) threads = 256;
     pthread_t *tids = (pthread_t *)calloc((size_t)threads, sizeof(pthread_t));
     CpuArg *args = (CpuArg *)calloc((size_t)threads, sizeof(CpuArg));
-    if (!tids || !args) { free(tids); free(args); *out_total = 0; *out_elapsed = 0; return 0; }
+    unsigned char *started = (unsigned char *)calloc((size_t)threads, 1);
+    if (!tids || !args || !started) { free(tids); free(args); free(started); *out_total = 0; *out_elapsed = 0; return 0; }
     for (int i = 0; i < threads; i++) {
         args[i].seconds = seconds;
         args[i].seed = 0x9e3779b97f4a7c15ULL * (unsigned long long)(i + 1);
         args[i].ops = 0;
+        args[i].sink = 0;
+        started[i] = 0;
     }
     double t0 = now_sec();
-    for (int i = 0; i < threads; i++) pthread_create(&tids[i], NULL, cpu_worker, &args[i]);
-    for (int i = 0; i < threads; i++) pthread_join(tids[i], NULL);
+    for (int i = 0; i < threads; i++) {
+        if (pthread_create(&tids[i], NULL, cpu_worker, &args[i]) == 0) {
+            started[i] = 1;
+        } else {
+            args[i].ops = 0;
+            args[i].sink = 0;
+        }
+    }
+    for (int i = 0; i < threads; i++) {
+        if (started[i]) pthread_join(tids[i], NULL);
+    }
     double t1 = now_sec();
     long long total = 0;
-    for (int i = 0; i < threads; i++) total += args[i].ops;
+    unsigned long long sink = 0;
+    for (int i = 0; i < threads; i++) {
+        total += args[i].ops;
+        sink ^= args[i].sink;
+    }
+    g_sink = sink;
     *out_total = total;
     double dt = t1 - t0;
-    if (dt <= 0) dt = 0.000001;
+    if (dt <= 0.000001) dt = 0.000001;
     *out_elapsed = dt;
     free(tids);
     free(args);
+    free(started);
     return (double)total / dt;
 }
 
@@ -1632,24 +1704,32 @@ CEOF
 }
 
 probe_other_storage_macos() {
-  local dir="$1" probe="${1%/}/.macwild-size-probe-$$.bin"
-  BENCH_STORAGE_FILE="$probe"
-  local t0 t1 out secs mbs fallback=0
+  local dir="$1" probe="${2:-}"
+  local created=0
+  if [[ -z "$probe" ]]; then
+    probe="$(mktemp "${dir%/}/.macwild-size-probe.XXXXXX" 2>/dev/null)" || { print -r -- "0|0|1"; return; }
+    created=1
+  fi
+  local expected_bytes=$(( 64 * 1048576 ))
+  local t0 t1 out secs mbs=0 fallback=0 rc=0 final_size=0
   t0="$(bench_time_sec)"
-  out="$(LC_ALL=C dd if=/dev/zero of="$probe" bs=1m count=64 oflag=direct conv=fsync 2>&1)"
+  out="$(LC_ALL=C dd if=/dev/zero of="$probe" bs=1m count=64 oflag=direct conv=fsync 2>&1)"; rc=$?
   t1="$(bench_time_sec)"
-  if [[ -z "$(_dd_line "$out")" ]]; then
+  final_size="$(stat -f '%z' "$probe" 2>/dev/null)"
+  if (( rc != 0 )) || [[ -z "$(_dd_line "$out")" ]] || [[ "$final_size" != "$expected_bytes" ]]; then
     fallback=1
     t0="$(bench_time_sec)"
-    out="$(LC_ALL=C dd if=/dev/zero of="$probe" bs=1m count=64 conv=fsync 2>&1)"
+    out="$(LC_ALL=C dd if=/dev/zero of="$probe" bs=1m count=64 conv=fsync 2>&1)"; rc=$?
     t1="$(bench_time_sec)"
+    final_size="$(stat -f '%z' "$probe" 2>/dev/null)"
   fi
   rm -f -- "$probe" 2>/dev/null
-  BENCH_STORAGE_FILE=""
-  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0.001) d=0.001; printf "%.3f", d }')"
-  if [[ -n "$(_dd_line "$out")" ]]; then
+  (( created )) && BENCH_STORAGE_FILE=""
+  if (( rc == 0 )) && [[ -n "$(_dd_line "$out")" ]] && [[ "$final_size" == "$expected_bytes" ]]; then
+    secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0.001) d=0.001; printf "%.3f", d }')"
     mbs="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (64.0 * 1048576.0 / 1000000.0) / s }')"
   else
+    secs=0
     mbs=0
   fi
   print -r -- "${mbs}|${secs}|${fallback}"
@@ -1672,8 +1752,16 @@ resolve_storage_test_size() {
     STORAGE_SIZE_PROBE=""
     return
   fi
-  local probe_out probe_mbs probe_secs probe_fb chosen
-  probe_out="$(probe_other_storage_macos "$dir")"
+  local probe_out probe_mbs probe_secs probe_fb chosen probe_file=""
+  probe_file="$(mktemp "${dir%/}/.macwild-size-probe.XXXXXX" 2>/dev/null)" || probe_file=""
+  if [[ -n "$probe_file" ]]; then
+    BENCH_STORAGE_FILE="$probe_file"
+    probe_out="$(probe_other_storage_macos "$dir" "$probe_file")"
+    rm -f -- "$probe_file" 2>/dev/null
+    BENCH_STORAGE_FILE=""
+  else
+    probe_out="0|0|1"
+  fi
   probe_mbs="${probe_out%%|*}"
   probe_secs="$(printf '%s' "$probe_out" | cut -d'|' -f2)"
   probe_fb="$(printf '%s' "$probe_out" | cut -d'|' -f3)"
@@ -1695,18 +1783,25 @@ resolve_storage_test_size() {
 run_storage_test() {
   section "Storage Speed Test"
 
-  local dir avail_mb size_mb
+  local dir avail_mb size_mb=0
   dir="${TMPDIR:-/tmp}"
   dir="${dir%/}"
   [[ -d "$dir" ]] || dir="/tmp"
   if [[ -z "${STORAGE_TYPE:-}" ]]; then
     detect_storage_details ""
   fi
-  resolve_storage_test_size "$dir"
-  size_mb="$RESOLVED_SIZE_MB"
   avail_mb="$(df -m "$dir" 2>/dev/null | awk 'NR==2 { print $4 }')"
   [[ "$avail_mb" == <-> ]] || avail_mb=0
-  local need_mb=$(( size_mb + 512 ))
+  local type_norm="${STORAGE_TYPE:-other}" type_known=0 override_given=0 skip_probe=0
+  case "$type_norm" in hdd|emmc|ufs|nvme) type_known=1 ;; esac
+  [[ "$STORAGE_TEST_MB" != "auto" ]] && override_given=1
+  if (( ! type_known && ! override_given && avail_mb < 128 )); then
+    skip_probe=1
+  fi
+  if (( ! skip_probe )); then
+    resolve_storage_test_size "$dir"
+    size_mb="$RESOLVED_SIZE_MB"
+  fi
 
   row "Storage Type" "$(storage_type_label "$STORAGE_TYPE")"
   row "Drive Model" "${STORAGE_MODEL:-N/A}"
@@ -1717,12 +1812,20 @@ run_storage_test() {
     row "Drive Vendor" "$STORAGE_VENDOR"
   fi
   row "Drive Firmware" "${STORAGE_FIRMWARE:-N/A}"
+  row "Target Folder" "$dir"
+  if (( skip_probe )); then
+    row "Status" "Skipped: not enough free space for 64 MiB size probe (need at least 128 MiB free, have ${avail_mb} MiB)"
+    note "No probe or temporary file was created."
+    BENCH_STORAGE_SCORE=""
+    BENCH_STORAGE_METRIC=""
+    return
+  fi
   row "Test Size" "${size_mb} MiB ($(awk -v m="$size_mb" 'BEGIN { printf "%.1f", m/1024 }') GiB)"
   row "Size Rule" "${STORAGE_SIZE_RULE:-auto}"
   if [[ -n "$STORAGE_SIZE_PROBE" ]]; then
     row "Size Probe" "$STORAGE_SIZE_PROBE"
   fi
-  row "Target Folder" "$dir"
+  local need_mb=$(( size_mb + 512 ))
 
   if (( avail_mb < need_mb )); then
     row "Status" "Skipped: not enough free space (need ${need_mb} MiB, have ${avail_mb} MiB)"
@@ -1732,60 +1835,71 @@ run_storage_test() {
     return
   fi
 
-  local bench_file="${dir}/.macwild-storage-test-$$.bin"
+  local bench_file
+  bench_file="$(mktemp "${dir}/.macwild-storage-test.XXXXXX" 2>/dev/null)" || {
+    row "Status" "Skipped: could not create a temporary file in ${dir}"
+    BENCH_STORAGE_SCORE=""
+    BENCH_STORAGE_METRIC=""
+    return
+  }
   BENCH_STORAGE_FILE="$bench_file"
-  local out wsecs wmbs wline rsecs rmbs rline mode_parts="" fallback=0
+  local expected_bytes=$(( size_mb * 1048576 ))
+  local out wsecs wmbs wline rsecs rmbs rline mode_parts="" fallback=0 rc=0 write_ok=0
   local t0 t1
 
   # Write pass: direct I/O + fsync
   t0="$(bench_time_sec)"
-  out="$(LC_ALL=C dd if=/dev/zero of="$bench_file" bs=1m count="$size_mb" oflag=direct conv=fsync 2>&1)"
+  out="$(LC_ALL=C dd if=/dev/zero of="$bench_file" bs=1m count="$size_mb" oflag=direct conv=fsync 2>&1)"; rc=$?
   t1="$(bench_time_sec)"
   wsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
   wline="$(_dd_line "$out")"
-  if [[ -z "$wline" || ! -f "$bench_file" ]]; then
+  if (( rc != 0 )) || [[ -z "$wline" ]] || [[ "$(stat -f '%z' "$bench_file" 2>/dev/null)" != "$expected_bytes" ]]; then
     fallback=1
     t0="$(bench_time_sec)"
-    out="$(LC_ALL=C dd if=/dev/zero of="$bench_file" bs=1m count="$size_mb" conv=fsync 2>&1)"
+    out="$(LC_ALL=C dd if=/dev/zero of="$bench_file" bs=1m count="$size_mb" conv=fsync 2>&1)"; rc=$?
     t1="$(bench_time_sec)"
     wsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
     wline="$(_dd_line "$out")"
   fi
   wmbs=""
-  if [[ -n "$wline" && -f "$bench_file" ]]; then
+  if (( rc == 0 )) && [[ -n "$wline" ]] && [[ "$(stat -f '%z' "$bench_file" 2>/dev/null)" == "$expected_bytes" ]]; then
+    write_ok=1
     wmbs="$(awk -v mb="$size_mb" -v s="$wsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
     row "Write Speed" "${wmbs} MB/s (${wsecs} s, $([[ $fallback -eq 0 ]] && echo "direct I/O + fsync" || echo "buffered fallback"))"
   else
-    row "Write Speed" "Failed (could not write temporary file)"
+    row "Write Speed" "Failed (could not write complete temporary file)"
   fi
 
   sync 2>/dev/null
 
   # Read pass: direct I/O to bypass page cache
-  fallback=0
-  t0="$(bench_time_sec)"
-  out="$(LC_ALL=C dd if="$bench_file" of=/dev/null bs=1m count="$size_mb" iflag=direct 2>&1)"
-  t1="$(bench_time_sec)"
-  rsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
-  rline="$(_dd_line "$out")"
-  if [[ -z "$rline" ]]; then
-    fallback=1
+  rmbs=""
+  if (( write_ok )); then
+    fallback=0; rc=0
     t0="$(bench_time_sec)"
-    out="$(LC_ALL=C dd if="$bench_file" of=/dev/null bs=1m count="$size_mb" 2>&1)"
+    out="$(LC_ALL=C dd if="$bench_file" of=/dev/null bs=1m count="$size_mb" iflag=direct 2>&1)"; rc=$?
     t1="$(bench_time_sec)"
     rsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
     rline="$(_dd_line "$out")"
+    if (( rc != 0 )) || [[ -z "$rline" ]]; then
+      fallback=1
+      t0="$(bench_time_sec)"
+      out="$(LC_ALL=C dd if="$bench_file" of=/dev/null bs=1m count="$size_mb" 2>&1)"; rc=$?
+      t1="$(bench_time_sec)"
+      rsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
+      rline="$(_dd_line "$out")"
+    fi
+    if (( rc == 0 )) && [[ -n "$rline" ]]; then
+      rmbs="$(awk -v mb="$size_mb" -v s="$rsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+      row "Read Speed" "${rmbs} MB/s (${rsecs} s, $([[ $fallback -eq 0 ]] && echo "direct I/O" || echo "buffered fallback"))"
+    else
+      row "Read Speed" "Failed"
+    fi
+  else
+    row "Read Speed" "Skipped (write failed)"
   fi
   rm -f -- "$bench_file" 2>/dev/null
   BENCH_STORAGE_FILE=""
-
-  rmbs=""
-  if [[ -n "$rline" ]]; then
-    rmbs="$(awk -v mb="$size_mb" -v s="$rsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
-    row "Read Speed" "${rmbs} MB/s (${rsecs} s, $([[ $fallback -eq 0 ]] && echo "direct I/O" || echo "buffered fallback"))"
-  else
-    row "Read Speed" "Failed"
-  fi
 
   if [[ "$wmbs" == <-> && "$rmbs" == <-> && "$wmbs" -gt 0 && "$rmbs" -gt 0 ]]; then
     local metric score
@@ -1821,11 +1935,16 @@ run_memtester_optional() {
     local ans
     read -r ans
     if [[ "$ans" == [Yy]* ]]; then
-      if brew install memtester >/dev/null 2>&1 && have memtester; then
+      local brew_out="" brew_rc=0
+      brew_out="$(brew install memtester 2>&1)" || brew_rc=$?
+      if (( brew_rc == 0 )) && have memtester; then
         bin="memtester"
         note "Installed memtester via Homebrew; running optional deep RAM pattern test."
       else
-        note "memtester installation failed; skipping optional deep RAM pattern test."
+        local brew_err
+        brew_err="$(printf '%s\n' "$brew_out" | grep -iE 'error|failed|fatal' | tail -1)"
+        [[ -n "$brew_err" ]] || brew_err="$(printf '%s\n' "$brew_out" | tail -1)"
+        note "memtester installation failed${brew_err:+: ${brew_err}}; skipping optional deep RAM pattern test."
         return 1
       fi
     else
@@ -1975,7 +2094,7 @@ run_cpu_stress_test() {
 
   row "GPU Stress Test" "Skipped (no on-device app/root required; GPU not tested)"
   note "CPU stress runs all cores for ${STRESS_SECONDS}s and compares late vs early throughput to detect throttling."
-  note "macOS die temperature needs sudo powermetrics; see 'sudo mw --deep' for thermal snapshot."
+  note "macOS thermal pressure/sensor readings need sudo powermetrics; see 'sudo mw --deep' for a thermal snapshot."
 }
 
 run_benchmark_suite() {
@@ -2084,7 +2203,7 @@ build_summary() {
   if [[ "${SMART_OK:-0}" == "0" ]]; then
     add_finding "ISSUE" "Storage SMART health not confirmed (status: ${STORAGE_SMART_STATUS:-Unknown})"
   fi
-  if [[ "${SMART_MEDIA_ERRORS:-}" == <-> ]] && (( SMART_MEDIA_ERRORS > 0 )); then
+  if [[ "${SMART_MEDIA_ERRORS_NUM:-}" == <-> ]] && (( SMART_MEDIA_ERRORS_NUM > 0 )); then
     add_finding "ISSUE" "NVMe media/data integrity errors: ${SMART_MEDIA_ERRORS}"
   fi
   if [[ "${SMART_USED_NUM:-}" == <-> ]] && (( SMART_USED_NUM >= 80 )); then
@@ -2093,8 +2212,8 @@ build_summary() {
 
   # Security posture
   case "${SIP_STATUS:-}" in
-    *enabled*|*Enabled*) ;;
-    *) add_finding "ISSUE" "System Integrity Protection is not enabled (${SIP_STATUS:-unknown})" ;;
+    enabled|Enabled) ;;
+    *) add_finding "ISSUE" "System Integrity Protection is not fully enabled (${SIP_STATUS:-unknown})" ;;
   esac
   case "${FILEVAULT_STATUS:-}" in
     On) ;;
@@ -2166,22 +2285,23 @@ build_summary() {
 # Redaction
 # ---------------------------------------------------------------------------
 redact_line() {
-  local s="$1" allow_ip="${2:-1}" t
-  # Longest-first replacement prevents /Users/<name> from becoming
-  # /Users/[REDACTED] when the bare username is also a redaction term.
-  for t in "${REDACT_TERMS[@]}"; do
-    [[ -n "$t" ]] || continue
-    s="${s//"$t"/[REDACTED]}"
-  done
-  # Regex pass: UUIDs, MAC addresses, IPv4 (valid octets only), IPv6.
-  # Version-like fields skip IPv4 so strings such as 4.31.1.12 stay intact.
-  s="$(printf '%s' "$s" | ALLOW_IP="$allow_ip" perl -0777 -pe '
+  local s="$1" allow_ip="${2:-1}" terms_joined
+  # Longest-first, word-bounded replacement prevents partial/unrelated matches.
+  terms_joined="$(printf '%s\n' "${REDACT_TERMS[@]}")"
+  s="$(printf '%s' "$s" | ALLOW_IP="$allow_ip" REDACT_TERMS="$terms_joined" perl -0777 -pe '
+    BEGIN { @terms = split /\n/, ($ENV{REDACT_TERMS}//""); }
+    for my $t (@terms) {
+      next if $t eq "";
+      my $re = qr/(?<![A-Za-z0-9_])\Q$t\E(?![A-Za-z0-9_])/;
+      s/$re/[REDACTED]/g;
+    }
     s/\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b/[REDACTED-UUID]/g;
     s/\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/[REDACTED-MAC]/g;
     if (($ENV{ALLOW_IP}//"1") eq "1") {
+      s/(?<![A-Za-z0-9_:])::ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![A-Za-z0-9_:])/[REDACTED-IP]/gi;
       s/(?<![0-9A-Za-z._-])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9A-Za-z._-])/[REDACTED-IP]/g;
+      s/(?<![A-Za-z0-9_:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}))(?![0-9A-Fa-f:])/[REDACTED-IP]/g;
     }
-    s/(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))(?![0-9A-Fa-f:])/[REDACTED-IP]/g;
   ' 2>/dev/null)"
   print -r -- "$s"
 }
@@ -2189,14 +2309,14 @@ redact_line() {
 apply_redaction() {
   (( REDACT )) || return 0
   sort_redaction_terms
-  local i label allow_ip
+  local i label allow_ip non_ip_re
+  non_ip_re='(^|[^a-z])(version|firmware|revision|build|kernel|driver|model|bundle|hardware|serial|os|culture|locale)([^a-z]|$)'
   for (( i = 1; i <= ${#REC_VALUE[@]}; i++ )); do
     label="${REC_LABEL[$i]:-}"
     allow_ip=1
-    case "$label" in
-      *Version*|*version*|*Firmware*|*firmware*|*Revision*|*Build*|*build*|*Kernel*|*Driver*|*Model*|*Bundle*|*Hardware*|*Serial*|*OS*)
-        allow_ip=0 ;;
-    esac
+    if [[ "${label:l}" =~ $non_ip_re ]]; then
+      allow_ip=0
+    fi
     REC_VALUE[$i]="$(redact_line "${REC_VALUE[$i]}" "$allow_ip")"
   done
 }
@@ -2341,6 +2461,9 @@ _build_json() {
 
 csv_escape() {
   local s="$1"
+  if [[ "$s" == [=+\-@]* || "$s" == $'\t'* || "$s" == $'\r'* ]]; then
+    s="'$s"
+  fi
   s="${s//\"/\"\"}"
   printf '"%s"' "$s"
 }
@@ -2498,6 +2621,7 @@ main() {
   preflight
 
   if (( BENCH_MODE )); then
+    collect_profiler_data
     init_redaction_terms
     detect_storage_details ""
     run_benchmark_suite
